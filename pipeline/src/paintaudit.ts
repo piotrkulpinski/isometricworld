@@ -255,7 +255,8 @@ export async function windowFlaws(ctx: Ctx, i: number, j: number, painting: stri
         continue;
       }
       f.walls++;
-      if (isRed(...p) && !isWarmRed(...r)) { f.redWalls++; flags[k] |= 4; } // red where the render is not red-brown at all
+      // red where the render is not red-brown at all; dark render cells are tree trunks (Las Wolski's pines), not walls
+      if (isRed(...p) && !isWarmRed(...r) && hsv(...r)[2] > 0.35) { f.redWalls++; flags[k] |= 4; }
       if (glassy(p) && contrast[k] > 14 && !glassy(r)) flags[k] |= 32;
     } else if (cls[k] === ROAD) {
       f.road++;
