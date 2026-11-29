@@ -5,7 +5,8 @@
  *
  *   pedAsphalt   pedestrian ground (plaza, paving, market) painted as grey asphalt
  *   pedObjects   pedestrian ground painted with saturated or dark objects (cars, shopfronts, umbrellas)
- *   redWalls     buildings painted brick/tile red where the render's colour is not red (plaster turned brick)
+ *   redWalls     buildings painted brick/tile red where the render's colour is not red-brown at all (plaster turned
+ *                brick); a muted red-brown in the render (orthophoto roof colours) counts as red
  *   streetTrees  road surface painted as tree or grass green where the render shows no green
  *   glassWalls   walls painted as a blue-grey glass grid (curtain wall, office or prison look) where the render's wall
  *                is plaster, brick or stone (Wawel castle in the Kraków pilot)
@@ -145,6 +146,8 @@ export const hsv = (r: number, g: number, b: number) => {
 };
 /** brick or tile red-brown */
 const isRed = (r: number, g: number, b: number) => { const [h, s, v] = hsv(r, g, b); return (h <= 28 || h >= 340) && s > 0.45 && v > 0.3 && v < 0.92; }; // not brown ballast or dark wood
+/** red-brown in the render already, if muted: the orthophoto's terracotta roofs (s 0.25–0.4) the painting saturates */
+const isWarmRed = (r: number, g: number, b: number) => { const [h, s, v] = hsv(r, g, b); return (h <= 35 || h >= 340) && s > 0.2 && v > 0.2; };
 const isGreen = (r: number, g: number, b: number) => { const [h, s] = hsv(r, g, b); return h >= 55 && h <= 170 && s > 0.2; };
 /** asphalt: mid grey, nearly unsaturated */
 const isAsphalt = (r: number, g: number, b: number) => { const [, s, v] = hsv(r, g, b); return s < 0.16 && v > 0.2 && v < 0.62 && b >= r - 2; }; // cool grey: warm paving-pattern lines are not asphalt
@@ -252,7 +255,7 @@ export async function windowFlaws(ctx: Ctx, i: number, j: number, painting: stri
         continue;
       }
       f.walls++;
-      if (isRed(...p) && !isRed(...r)) { f.redWalls++; flags[k] |= 4; }
+      if (isRed(...p) && !isWarmRed(...r)) { f.redWalls++; flags[k] |= 4; } // red where the render is not red-brown at all
       if (glassy(p) && contrast[k] > 14 && !glassy(r)) flags[k] |= 32;
     } else if (cls[k] === ROAD) {
       f.road++;
