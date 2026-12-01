@@ -7,7 +7,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { activeRegion, llhToPixel } from "./camera.ts";
-import { RAW } from "./paths.ts";
+import { PIPELINE, RAW } from "./paths.ts";
 import { REGIONS } from "./places.ts";
 
 type Pt = [number, number];
@@ -16,9 +16,10 @@ type Pt = [number, number];
 export function outlineLatLon(region = activeRegion()): Pt[][] | null {
   const R = REGIONS[region], o = R.outline;
   if (!o) return null;
-  if (!R.osmExtract) throw new Error(`${region}: outline needs osmExtract`);
   const rings: Pt[][] = [];
-  for (const id of o.relations) rings.push(...relationRings(R.osmExtract, id).map((r) => o.clip ? clipRing(r, o.clip) : r)
+  if (o.ring) rings.push(...(JSON.parse(readFileSync(join(PIPELINE, o.ring), "utf8")) as Pt[][]).map((r) => r.map(([a, b]) => [a, b] as Pt)));
+  else if (!R.osmExtract) throw new Error(`${region}: outline needs osmExtract`);
+  for (const id of o.ring ? [] : o.relations) rings.push(...relationRings(R.osmExtract!, id).map((r) => o.clip ? clipRing(r, o.clip) : r)
     .map((r) => o.westOf ? clipWestOf(r, o.westOf) : r));
   for (const r of rings) if (r.length > 1 && r[0][0] === r.at(-1)![0] && r[0][1] === r.at(-1)![1]) r.pop(); // GeoJSON repeats the first vertex
   for (let i = rings.length - 1; i >= 0; i--) if (rings[i].length < 3) rings.splice(i, 1); // wholly outside the clip
