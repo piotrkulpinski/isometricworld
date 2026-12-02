@@ -720,6 +720,40 @@ async function openLandInvented(out: string, input: string) {
   for (let c = 0; c < G * G; c++) if (r[c] >= 0.7 && p[c] >= 0.5) inv++;
   return inv / (G * G);
 }
+
+/**
+ * The same test on each overlap band (128 px) at 16 px cells: a painted neighbour's invented edge, copied in for seam
+ * continuation, survives in the band even after the neighbour is repainted (Kraków, Dec 2026: strips of town along
+ * window edges). Returns the worst band's share; good windows stay ≤ 8 %, copied strips reach 10–22 %.
+ */
+async function bandInvented(out: string, render: string | Buffer) {
+  const N = 1024, C = 16, G = N / C, B = OVERLAP / C;
+  const open = (r: number, g: number, b: number) => {
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b), sat = mx ? (mx - mn) / mx : 0;
+    if (sat < 0.22) return false;
+    return (b > r && b > g * 0.95) || (g >= r * 0.9 && g > b * 1.15);
+  };
+  const built = (r: number, g: number, b: number) => {
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b), sat = mx ? (mx - mn) / mx : 0, v = mx / 255, d = mx - mn;
+    const h = d ? 60 * (mx === r ? ((g - b) / d + 6) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4) : 0;
+    return (sat < 0.18 && v > 0.3 && v < 0.93) || ((h <= 18 || h >= 345) && sat > 0.45 && v > 0.35 && v < 0.88);
+  };
+  const cellsOf = async (f: string | Buffer, test: (r: number, g: number, b: number) => boolean) => {
+    const d = await sharp(f).removeAlpha().resize(N, N, { fit: "fill" }).raw().toBuffer(), c = new Float32Array(G * G);
+    for (let q = 0; q < N * N; q++) if (test(d[q * 3], d[q * 3 + 1], d[q * 3 + 2])) c[Math.floor(Math.floor(q / N) / C) * G + Math.floor((q % N) / C)]++;
+    for (let k = 0; k < c.length; k++) c[k] /= C * C;
+    return c;
+  };
+  const [p, r] = [await cellsOf(out, built), await cellsOf(render, open)];
+  const side = [0, 0, 0, 0];
+  for (let y = 0; y < G; y++) for (let x = 0; x < G; x++) {
+    const c = y * G + x;
+    if (!(r[c] >= 0.7 && p[c] >= 0.5)) continue;
+    if (x < B) side[0]++; if (x >= G - B) side[1]++; if (y < B) side[2]++; if (y >= G - B) side[3]++;
+  }
+  return Math.max(...side) / (B * G);
+}
+export const MAX_BAND_INVENTED = 0.09;
 /** openLandInvented limit: above it a painting is refused (every region). */
 export const MAX_OPEN_INVENTED = 0.06;
 
@@ -875,9 +909,13 @@ async function paintWindow(i: number, j: number) {
       if (structured && r.score < 0.25) { console.warn(`  ${i}_${j}: match ${r.score.toFixed(2)} after 3 attempts: not this place, left unpainted`); return; }
       // another place or a town painted over open land (openLandInvented): refused on every attempt, never kept
       const openInv = await openLandInvented(join(work, "out.png"), join(work, "input.png"));
-      writeFileSync(join(work, "layout.json"), JSON.stringify({ openInvented: openInv }));
-      if (openInv > MAX_OPEN_INVENTED) {
-        const why = `${(openInv * 100).toFixed(0)} % of open land painted built-up (another place or an invented town)`;
+      // the bands against the plain render (input.png carries the neighbours' pasted strips)
+      const plain = await (await cropGlobal(i * STRIDE, j * STRIDE, WIN, WIN)).png().toBuffer();
+      const bandInv = await bandInvented(join(work, "out.png"), plain);
+      writeFileSync(join(work, "layout.json"), JSON.stringify({ openInvented: openInv, bandInvented: bandInv }));
+      if (openInv > MAX_OPEN_INVENTED || bandInv > MAX_BAND_INVENTED) {
+        const why = openInv > MAX_OPEN_INVENTED ? `${(openInv * 100).toFixed(0)} % of open land painted built-up (another place or an invented town)`
+          : `an edge band ${(bandInv * 100).toFixed(0)} % built-up over open land (a neighbour's invented strip carried over)`;
         if (attempt < 3) { console.warn(`  ${i}_${j}: ${why}, repainting`); continue; }
         console.warn(`  ${i}_${j}: ${why} after 3 attempts: left unpainted`); return;
       }
@@ -1127,6 +1165,19 @@ async function assemble(all = false, only?: Set<string>) {
     return pixCache.get(key)!;
   };
 
+  /** a window's tone: its pixels blurred (σ 24 px), cached like windowPixels */
+  const lowCache = new Map<string, Promise<Buffer>>();
+  const windowLow = (i: number, j: number) => {
+    const key = `${i}_${j}`;
+    if (!lowCache.has(key)) {
+      if (lowCache.size >= 48) lowCache.delete(lowCache.keys().next().value!);
+      lowCache.set(key, windowPixels(i, j).then((px) => sharp(px, { raw: { width: WIN, height: WIN, channels: 3 } }).blur(24).raw().toBuffer()));
+    }
+    return lowCache.get(key)!;
+  };
+  /** tone weight across the overlap toward a painted neighbour: 0 at the window's edge, 1 past the overlap (smooth) */
+  const toneRamp = (k: number) => { const t = Math.min(1, Math.max(0, (k + 0.5) / OVERLAP)); return t * t * (3 - 2 * t); };
+
   /**
    * Seam between window (i,j) and its right (dx=1) or lower (dy=1) neighbour: per row (or column) the band position
    * where the switch happens, found by dynamic programming as the path of least colour difference through the
@@ -1263,10 +1314,14 @@ async function assemble(all = false, only?: Set<string>) {
       && have.every(([i, j]) => mtime(winFile(i, j)) <= mtime(tile))
       && !(partial && existsSync(renderFile(tx, ty)) && mtime(renderFile(tx, ty)) > mtime(tile))) continue;
     const acc = new Float32Array(T * T * 3), wsum = new Float32Array(T * T);
+    // two bands: detail (pixels minus their blur) is cut along the seams; tone (the blur) fades across the whole
+    // overlap, so two windows that disagree in colour meet in a soft gradient, not a step (fields, water, lawns)
+    const lacc = new Float32Array(T * T * 3), lsum = new Float32Array(T * T);
     // painted share per pixel near windows skipped for good (the render shows the rest)
     const fade = skipFade(tx, ty);
     for (const [i, j] of have) {
-      const px = await windowPixels(i, j), ww = await windowWeights(i, j);
+      const px = await windowPixels(i, j), ww = await windowWeights(i, j), lp = await windowLow(i, j);
+      const nb = [isPainted(i - 1, j), isPainted(i + 1, j), isPainted(i, j - 1), isPainted(i, j + 1)];
       const ox = i * STRIDE - tx * T, oy = j * STRIDE - ty * T;
       for (let y = Math.max(0, oy); y < Math.min(T, oy + WIN); y++)
         for (let x = Math.max(0, ox); x < Math.min(T, ox + WIN); x++) {
@@ -1275,8 +1330,11 @@ async function assemble(all = false, only?: Set<string>) {
           const wx = x - ox, wy = y - oy, s = (wy * WIN + wx) * 3, d = y * T + x;
           const w = Math.max(ww[wy * WIN + wx], 1e-4 * ramp[wx] * ramp[wy]);
           if (w <= 0) continue;
-          acc[d * 3] += px[s] * w; acc[d * 3 + 1] += px[s + 1] * w; acc[d * 3 + 2] += px[s + 2] * w;
+          acc[d * 3] += (px[s] - lp[s]) * w; acc[d * 3 + 1] += (px[s + 1] - lp[s + 1]) * w; acc[d * 3 + 2] += (px[s + 2] - lp[s + 2]) * w;
           wsum[d] += w;
+          const lw = Math.max(1e-4, (nb[0] ? toneRamp(wx) : 1) * (nb[1] ? toneRamp(WIN - 1 - wx) : 1) * (nb[2] ? toneRamp(wy) : 1) * (nb[3] ? toneRamp(WIN - 1 - wy) : 1));
+          lacc[d * 3] += lp[s] * lw; lacc[d * 3 + 1] += lp[s + 1] * lw; lacc[d * 3 + 2] += lp[s + 2] * lw;
+          lsum[d] += lw;
         }
     }
     const out = Buffer.alloc(T * T * 3);
@@ -1284,8 +1342,10 @@ async function assemble(all = false, only?: Set<string>) {
     const render = (partial || fade) && existsSync(renderFile(tx, ty)) ? await sharp(renderFile(tx, ty)).removeAlpha().raw().toBuffer() : null;
     for (let d = 0; d < T * T; d++) {
       const w = wsum[d];
-      for (let c = 0; c < 3; c++)
-        out[d * 3 + c] = render && w < 1e-3 ? acc[d * 3 + c] + render[d * 3 + c] * (1 - w) : acc[d * 3 + c] / Math.max(w, 1e-6);
+      for (let c = 0; c < 3; c++) {
+        const v = acc[d * 3 + c] / Math.max(w, 1e-6) + lacc[d * 3 + c] / Math.max(lsum[d], 1e-6);
+        out[d * 3 + c] = Math.max(0, Math.min(255, render && w < 1e-3 ? v * w + render[d * 3 + c] * (1 - w) : v));
+      }
       if (render && fade && w >= 1e-3 && fade[d] < 1)
         for (let c = 0; c < 3; c++) out[d * 3 + c] = Math.round(out[d * 3 + c] * fade[d] + render[d * 3 + c] * (1 - fade[d]));
     }
