@@ -690,9 +690,10 @@ async function edgeDensity(f: string) {
 }
 /**
  * Open land painted built-up (Kraków, Dec 2026): per 32 px cell, the share of "open" pixels (vegetation green, field
- * yellow, water blue) in render and painting. `invented` is the share of cells at least 70 % open in the render and at
- * most 35 % in the painting: a town painted over meadows, woods or a river (a call that painted another place, or from
- * its own prompt). Good paintings stay ≤ 3 %, the invented towns found on the live map scored 9–51 %. The whole-window
+ * yellow, water blue) in the render, built-up pixels (greys, red tile) in the painting. `invented` is the share of
+ * cells at least 70 % open in the render and at least 50 % built-up in the painting: a town painted over meadows, woods
+ * or a river (a call that painted another place, or from its own prompt). Good paintings stay ≤ 3.3 %, the invented
+ * towns found on the live map scored 7–36 %. The whole-window
  * match (register.ts) and edge densities missed them: the render's trees and fields have structure of their own.
  */
 async function openLandInvented(out: string, input: string) {
@@ -702,19 +703,25 @@ async function openLandInvented(out: string, input: string) {
     if (sat < 0.22) return false;
     return (b > r && b > g * 0.95) || (g >= r * 0.9 && g > b * 1.15);
   };
-  const cellsOf = async (f: string) => {
+  // built-up in the painting: greys (roofs, walls, streets) and red tile; not the saturated orange it paints fields in
+  const built = (r: number, g: number, b: number) => {
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b), sat = mx ? (mx - mn) / mx : 0, v = mx / 255, d = mx - mn;
+    const h = d ? 60 * (mx === r ? ((g - b) / d + 6) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4) : 0;
+    return (sat < 0.18 && v > 0.3 && v < 0.93) || ((h <= 18 || h >= 345) && sat > 0.45 && v > 0.35 && v < 0.88);
+  };
+  const cellsOf = async (f: string, test: (r: number, g: number, b: number) => boolean) => {
     const d = await sharp(f).removeAlpha().resize(N, N, { fit: "fill" }).raw().toBuffer(), c = new Float32Array(G * G);
-    for (let p = 0; p < N * N; p++) if (open(d[p * 3], d[p * 3 + 1], d[p * 3 + 2])) c[Math.floor(Math.floor(p / N) / C) * G + Math.floor((p % N) / C)]++;
+    for (let p = 0; p < N * N; p++) if (test(d[p * 3], d[p * 3 + 1], d[p * 3 + 2])) c[Math.floor(Math.floor(p / N) / C) * G + Math.floor((p % N) / C)]++;
     for (let k = 0; k < c.length; k++) c[k] /= C * C;
     return c;
   };
-  const [p, r] = [await cellsOf(out), await cellsOf(input)];
+  const [p, r] = [await cellsOf(out, built), await cellsOf(input, open)];
   let inv = 0;
-  for (let c = 0; c < G * G; c++) if (r[c] >= 0.7 && p[c] <= 0.35) inv++;
+  for (let c = 0; c < G * G; c++) if (r[c] >= 0.7 && p[c] >= 0.5) inv++;
   return inv / (G * G);
 }
 /** openLandInvented limit: above it a painting is refused (every region). */
-export const MAX_OPEN_INVENTED = 0.08;
+export const MAX_OPEN_INVENTED = 0.06;
 
 /** Structure invented on a nearly blank render (fields, tracks, squares): much busier painting than render. */
 async function inventedStructure(out: string, input: string) {
