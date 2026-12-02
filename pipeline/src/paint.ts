@@ -15,7 +15,7 @@
  * (--model / --effort: the Codex model that drives the image tool, when the one in ~/.codex/config.toml isn't
  * available to the logged-in ChatGPT account; negative window or centre values need the `=` form)
  */
-import { appendFileSync, copyFileSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import sharp, { type OverlayOptions } from "sharp";
@@ -71,8 +71,8 @@ rails or lane markings across a bridge deck.
 - Image 3 is only for style. Do not copy its buildings, layout or architecture.
 {aerialRule}{facades}{continuation}Output: one square 1024x1024 image, no text, no labels, no border, no vignette.
 
-Use ONLY the attached images: never search, list or open any other file or folder (no /tmp, no other windows' files). \
-When done, copy the final PNG to {out} and reply only with that path. If the image tool fails, refuses, or cannot see \
+First load each attached image FROM THIS FOLDER with the view_image tool ({files}), so the image tool sees them; use \
+ONLY those files: never search, list or open any other file or folder (no /tmp, no other windows' files). When done, copy the final PNG to {out} and reply only with that path. If the image tool fails, refuses, or cannot see \
 the attached images, do not create that file in any other way (never copy or edit the attached images): reply only FAILED.
 `;
 const PAINTED_STYLE = `Redraw image 1 as detailed isometric pixel-art-style city illustration in EXACTLY the style of image 3: \
@@ -632,7 +632,7 @@ async function falPaint(cwd: string, prompt: string, id: string): Promise<void> 
 function codexWindow(cwd: string, prompt: string): Promise<void> {
   const images = ["input.png", "height.png", "style.png", "trees.png", ...(args.aerial && !HYBRID ? ["aerial.png"] : []), ...REFS.map((_, k) => `ref${k + 1}.png`),
     ...(local.styleLocal ? ["style-local.png"] : [])];
-  return codex(cwd, images, prompt, { model: args.model, effort: args.effort });
+  return codex(cwd, images, prompt.replace("{files}", images.join(", ")), { model: args.model, effort: args.effort });
 }
 
 /** Share of a window's surface at sea level (from the height pass). */
@@ -1022,22 +1022,44 @@ async function harmoniseSea(saved?: number[]) {
  * window, solved so that neighbours agree in their overlaps (least squares, pulled weakly toward 0 so the
  * overall colour stays the painter's).
  */
+/**
+ * Colour offset per window, solved over every painted window of the REGION (all its areas), not this area alone: areas
+ * overlap and export takes each tile from one of them, so offsets solved per area gave the same window different
+ * colours in neighbouring areas, a checkerboard of tile-sized tint steps on the live map (Kraków, Dec 2026). The strip
+ * means are cached per window (by file mtime) in data/derived/strips-<region>.json.
+ */
 async function windowOffsets(): Promise<Map<string, number[]>> {
   const out = new Map<string, number[]>();
+  const cacheFile = join(DERIVED, `strips-${AREA.region}${SUFFIX}.json`);
+  const cache: Record<string, { mt: number; m: number[][] }> = existsSync(cacheFile) ? readJson(cacheFile) : {};
+  // every painted window of the region: this area's folder first, then the siblings'
+  const files = new Map<string, string>();
+  for (const d of [winDir, ...SIBLINGS.map((s) => join(s, `windows${SUFFIX}`))]) {
+    if (!existsSync(d)) continue;
+    for (const f of readdirSync(d)) if (f.endsWith(".png") && !files.has(f.slice(0, -4))) files.set(f.slice(0, -4), join(d, f));
+  }
   // mean colour of each painted window's four overlap strips
   const strips = new Map<string, number[][]>(); // left, right, top, bottom
-  for (const [i, j] of windows()) {
-    if (!existsSync(winFile(i, j))) continue;
-    const px = await sharp(winFile(i, j)).resize(WIN, WIN).removeAlpha().raw().toBuffer();
-    const m = [0, 1, 2, 3].map(() => [0, 0, 0]);
-    for (let y = 0; y < WIN; y++) for (let x = 0; x < WIN; x++) {
-      const s = (y * WIN + x) * 3;
-      const which = [x < OVERLAP, x >= STRIDE, y < OVERLAP, y >= STRIDE];
-      for (let k = 0; k < 4; k++) if (which[k]) for (let c = 0; c < 3; c++) m[k][c] += px[s + c];
+  let fresh = 0;
+  for (const [key, file] of files) {
+    const mt = statSync(file).mtimeMs;
+    let m = cache[key]?.mt === mt ? cache[key].m : null;
+    if (!m) {
+      const px = await sharp(file).resize(WIN, WIN).removeAlpha().raw().toBuffer();
+      m = [0, 1, 2, 3].map(() => [0, 0, 0]);
+      for (let y = 0; y < WIN; y++) for (let x = 0; x < WIN; x++) {
+        const s = (y * WIN + x) * 3;
+        const which = [x < OVERLAP, x >= STRIDE, y < OVERLAP, y >= STRIDE];
+        for (let k = 0; k < 4; k++) if (which[k]) for (let c = 0; c < 3; c++) m[k][c] += px[s + c];
+      }
+      m = m.map((v) => v.map((c) => c / (OVERLAP * WIN)));
+      cache[key] = { mt, m }; fresh++;
     }
-    strips.set(`${i}_${j}`, m.map((v) => v.map((c) => c / (OVERLAP * WIN))));
-    out.set(`${i}_${j}`, [0, 0, 0]);
+    strips.set(key, m);
+    out.set(key, [0, 0, 0]);
   }
+  for (const k of Object.keys(cache)) if (!files.has(k)) delete cache[k];
+  if (fresh) writeAtomicJson(cacheFile, cache);
   // d: how much brighter window w is than neighbour n in their shared strip
   const links = new Map<string, Array<[string, number[]]>>();
   for (const [k, m] of strips) {
@@ -1051,7 +1073,7 @@ async function windowOffsets(): Promise<Map<string, number[]>> {
     }
   }
   const PULL = 0.25; // weight of the pull toward 0 (vs 1 per neighbour)
-  for (let it = 0; it < 200; it++)
+  for (let it = 0; it < 400; it++)
     for (const [k, ls] of links) {
       const sum = [0, 0, 0];
       for (const [n, d] of ls) for (let c = 0; c < 3; c++) sum[c] += out.get(n)![c] - d[c];
@@ -1154,12 +1176,26 @@ async function assemble(all = false, only?: Set<string>) {
       for (let y = 0; y < WIN; y++) for (let x = 0; x < WIN; x++) w[y * WIN + x] = 1;
       const L = isPainted(i - 1, j) ? await seam(i - 1, j, true) : null, R = isPainted(i + 1, j) ? await seam(i, j, true) : null;
       const U = isPainted(i, j - 1) ? await seam(i, j - 1, false) : null, D = isPainted(i, j + 1) ? await seam(i, j, false) : null;
+      // over an even surface the least-different cut runs straight and leaves a tone step (Kraków's Vistula, lakes,
+      // fields and the Błonia), so even pixels cross-fade smoothly over the whole overlap instead
+      const px = await windowPixels(i, j);
+      // even surfaces (water, lawns, fields: little change to the pixel 2 px right and below) fade; trees, roofs and
+      // streets keep the cut, where a wide fade would show double images
+      const water = (k: number) => {
+        const x = k % WIN, y = (k - x) / WIN;
+        if (x + 2 >= WIN || y + 2 >= WIN) return false;
+        let g = 0;
+        for (const o of [k + 2, k + 2 * WIN]) for (let c = 0; c < 3; c++) g += Math.abs(px[k * 3 + c] - px[o * 3 + c]);
+        return g < 24;
+      };
+      const ease = (t: number) => { const c = Math.min(1, Math.max(0, t)); return c * c * (3 - 2 * c); };
       for (let y = 0; y < WIN; y++) for (let x = 0; x < WIN; x++) {
         let v = 1;
-        if (L && x < OVERLAP) v *= across(x, L[y]);
-        if (R && x >= STRIDE) v *= 1 - across(x - STRIDE, R[y]);
-        if (U && y < OVERLAP) v *= across(y, U[x]);
-        if (D && y >= STRIDE) v *= 1 - across(y - STRIDE, D[x]);
+        const wet = (L || R || U || D) && (x < OVERLAP || x >= STRIDE || y < OVERLAP || y >= STRIDE) && water(y * WIN + x);
+        if (L && x < OVERLAP) v *= wet ? ease((x + 0.5) / OVERLAP) : across(x, L[y]);
+        if (R && x >= STRIDE) v *= wet ? 1 - ease((x - STRIDE + 0.5) / OVERLAP) : 1 - across(x - STRIDE, R[y]);
+        if (U && y < OVERLAP) v *= wet ? ease((y + 0.5) / OVERLAP) : across(y, U[x]);
+        if (D && y >= STRIDE) v *= wet ? 1 - ease((y - STRIDE + 0.5) / OVERLAP) : 1 - across(y - STRIDE, D[x]);
         w[y * WIN + x] = v;
       }
       return w;
@@ -1265,6 +1301,8 @@ async function assemble(all = false, only?: Set<string>) {
 
 /** Windows left unpainted for good (--outline, --min-buildings): painted neighbours fade into the render towards them. */
 let SKIP = new Set<string>();
+
+function writeAtomicJson(file: string, data: unknown) { writeFileSync(`${file}.tmp`, JSON.stringify(data)); renameSync(`${file}.tmp`, file); }
 
 /** Set when free disk space ran out: no new window starts, the run ends after the ones in flight (exit code 3). */
 let diskStop: string | null = null;
