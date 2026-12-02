@@ -71,8 +71,9 @@ rails or lane markings across a bridge deck.
 - Image 3 is only for style. Do not copy its buildings, layout or architecture.
 {aerialRule}{facades}{continuation}Output: one square 1024x1024 image, no text, no labels, no border, no vignette.
 
-When done, copy the final PNG to {out} and reply only with that path. If the image tool fails or refuses, do not \
-create that file in any other way (never copy or edit the attached images): reply only FAILED.
+Use ONLY the attached images: never search, list or open any other file or folder (no /tmp, no other windows' files). \
+When done, copy the final PNG to {out} and reply only with that path. If the image tool fails, refuses, or cannot see \
+the attached images, do not create that file in any other way (never copy or edit the attached images): reply only FAILED.
 `;
 const PAINTED_STYLE = `Redraw image 1 as detailed isometric pixel-art-style city illustration in EXACTLY the style of image 3: \
 clean crisp 3D blocks with straight vertical walls, every facade drawn with regular window grids and \
@@ -687,6 +688,34 @@ async function edgeDensity(f: string) {
     if (Math.hypot(g[y * N + x + 1] - g[y * N + x - 1], g[(y + 1) * N + x] - g[(y - 1) * N + x]) > 40) e++;
   return e / ((N - 2) * (N - 2));
 }
+/**
+ * Open land painted built-up (Kraków, Dec 2026): per 32 px cell, the share of "open" pixels (vegetation green, field
+ * yellow, water blue) in render and painting. `invented` is the share of cells at least 70 % open in the render and at
+ * most 35 % in the painting: a town painted over meadows, woods or a river (a call that painted another place, or from
+ * its own prompt). Good paintings stay ≤ 3 %, the invented towns found on the live map scored 9–51 %. The whole-window
+ * match (register.ts) and edge densities missed them: the render's trees and fields have structure of their own.
+ */
+async function openLandInvented(out: string, input: string) {
+  const N = 256, C = 8, G = N / C;
+  const open = (r: number, g: number, b: number) => {
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b), sat = mx ? (mx - mn) / mx : 0;
+    if (sat < 0.22) return false;
+    return (b > r && b > g * 0.95) || (g >= r * 0.9 && g > b * 1.15);
+  };
+  const cellsOf = async (f: string) => {
+    const d = await sharp(f).removeAlpha().resize(N, N, { fit: "fill" }).raw().toBuffer(), c = new Float32Array(G * G);
+    for (let p = 0; p < N * N; p++) if (open(d[p * 3], d[p * 3 + 1], d[p * 3 + 2])) c[Math.floor(Math.floor(p / N) / C) * G + Math.floor((p % N) / C)]++;
+    for (let k = 0; k < c.length; k++) c[k] /= C * C;
+    return c;
+  };
+  const [p, r] = [await cellsOf(out), await cellsOf(input)];
+  let inv = 0;
+  for (let c = 0; c < G * G; c++) if (r[c] >= 0.7 && p[c] <= 0.35) inv++;
+  return inv / (G * G);
+}
+/** openLandInvented limit: above it a painting is refused (every region). */
+export const MAX_OPEN_INVENTED = 0.08;
+
 /** Structure invented on a nearly blank render (fields, tracks, squares): much busier painting than render. */
 async function inventedStructure(out: string, input: string) {
   const [p, r] = [await edgeDensity(out), await edgeDensity(input)];
@@ -783,6 +812,11 @@ async function paintWindow(i: number, j: number) {
     const t0 = Date.now();
     if (BACKEND === "fal") await falPaint(work, prompt, `${i}_${j}`);
     else await codexWindow(work, prompt);
+    // a call that went looking for images outside its folder (other calls' inputs in /private/tmp) painted another place
+    if (existsSync(join(work, "out.png")) && /rg --files[^\n]*\/(private\/)?tmp|krakow_refs|\/private\/tmp\/[\w-]+\.png/.test(readFileSync(join(work, "codex.log"), "utf8"))) {
+      renameSync(join(work, "out.png"), join(work, "out-foreign-refs.png"));
+      console.warn(`  ${i}_${j}: Codex read images outside its folder, output refused`);
+    }
     // under a usage limit Codex has "finished" by copying input.png to out.png: that is no painting
     if (existsSync(join(work, "out.png")) && (await copiedInput(join(work, "out.png"), join(work, "input.png")))) {
       renameSync(join(work, "out.png"), join(work, "out-copied-input.png"));
@@ -832,6 +866,14 @@ async function paintWindow(i: number, j: number) {
       }
       // below this it is another place, not a sloppy tracing: never kept, the window stays unpainted for a later run
       if (structured && r.score < 0.25) { console.warn(`  ${i}_${j}: match ${r.score.toFixed(2)} after 3 attempts: not this place, left unpainted`); return; }
+      // another place or a town painted over open land (openLandInvented): refused on every attempt, never kept
+      const openInv = await openLandInvented(join(work, "out.png"), join(work, "input.png"));
+      writeFileSync(join(work, "layout.json"), JSON.stringify({ openInvented: openInv }));
+      if (openInv > MAX_OPEN_INVENTED) {
+        const why = `${(openInv * 100).toFixed(0)} % of open land painted built-up (another place or an invented town)`;
+        if (attempt < 3) { console.warn(`  ${i}_${j}: ${why}, repainting`); continue; }
+        console.warn(`  ${i}_${j}: ${why} after 3 attempts: left unpainted`); return;
+      }
       const warp = structured && r.score > r.identity + 0.01;
       let note = "";
       if (local.groundChecks) {
@@ -1120,8 +1162,8 @@ async function assemble(all = false, only?: Set<string>) {
   };
 
   /**
-   * Painted share of each pixel of tile (tx,ty) near windows skipped for good (SKIP): a distance field to the nearest
-   * skipped window, eased over SKIP_FEATHER px, so the painting fades into the render with rounded corners and no
+   * Painted share of each pixel of tile (tx,ty) near windows that are not painted (skipped for good, or not yet): a
+   * distance field to the nearest such window, eased over SKIP_FEATHER px, so the painting fades into the render with rounded corners and no
    * window edges in it. Null when no skipped window is that close.
    */
   const SKIP_FEATHER = 192;
@@ -1131,7 +1173,8 @@ async function assemble(all = false, only?: Set<string>) {
     const rects: Array<[number, number, number, number]> = [];
     for (let j = Math.floor((y0 - WIN) / STRIDE) + 1; j * STRIDE < y1; j++)
       for (let i = Math.floor((x0 - WIN) / STRIDE) + 1; i * STRIDE < x1; i++)
-        if (SKIP.has(`${i}_${j}`)) rects.push([i * STRIDE, j * STRIDE, i * STRIDE + WIN, j * STRIDE + WIN]);
+        // skipped for good, or not painted (yet): a frontier mid-run fades too, so an upload never shows a hard box
+        if (SKIP.has(`${i}_${j}`) || !existsSync(winFile(i, j))) rects.push([i * STRIDE, j * STRIDE, i * STRIDE + WIN, j * STRIDE + WIN]);
     if (!rects.length) return null;
     const f = new Float32Array(T * T);
     for (let y = 0; y < T; y++) for (let x = 0; x < T; x++) {
@@ -1265,7 +1308,9 @@ async function main() {
     for (const [i, j] of wins) if (existsSync(winFile(i, j))) renameSync(winFile(i, j), join(keep, `${i}_${j}.png`));
     console.log(`  ${wins.length} windows over OSM 3D buildings; old paintings in ${keep}`);
   }
-  if (!args.window && !OLDER && !args.assemble && !args.parts) {
+  // --assemble too: an area finished earlier picks up the windows its neighbours painted since, so its edge tiles are
+  // rebuilt with them (export takes each tile from one area: a stale edge tile showed as a hard seam on the live map)
+  if (!args.window && !OLDER && !args.parts) {
     // reuse what other areas of the region painted: this area's windows and their neighbours (for continuation).
     // Each window is considered once (windows-reused.json): one this area has or had is never linked back, so a
     // window deleted on purpose (a seam fix, a dark window dropped) is repainted, not restored from a sibling.
