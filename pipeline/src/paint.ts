@@ -34,6 +34,7 @@ const MIN_BUILDINGS_N = 10;
 /** --min-buildings: a window with this share of tree crowns is painted too (woods and parks; only fields and water stay styled). */
 const MIN_TREES = 0.1;
 import { auditContext, crop, hsv, PED, windowClasses, windowFlaws } from "./paintaudit.ts";
+import { bandInvented, bandSides, bandSteps, MAX_BAND_INVENTED } from "./seams.ts";
 import { matchedWindow, VegetationCache } from "./vegetation.ts";
 
 const WIN = 1024, OVERLAP = 128, STRIDE = WIN - OVERLAP, T = CAMERA.tile;
@@ -740,39 +741,6 @@ async function openLandInvented(out: string, input: string) {
   return inv / (G * G);
 }
 
-/**
- * The same test on each overlap band (128 px) at 16 px cells: a painted neighbour's invented edge, copied in for seam
- * continuation, survives in the band even after the neighbour is repainted (Kraków, Dec 2026: strips of town along
- * window edges). Returns the worst band's share; good windows stay ≤ 8 %, copied strips reach 10–22 %.
- */
-async function bandInvented(out: string, render: string | Buffer) {
-  const N = 1024, C = 16, G = N / C, B = OVERLAP / C;
-  const open = (r: number, g: number, b: number) => {
-    const mx = Math.max(r, g, b), mn = Math.min(r, g, b), sat = mx ? (mx - mn) / mx : 0;
-    if (sat < 0.22) return false;
-    return (b > r && b > g * 0.95) || (g >= r * 0.9 && g > b * 1.15);
-  };
-  const built = (r: number, g: number, b: number) => {
-    const mx = Math.max(r, g, b), mn = Math.min(r, g, b), sat = mx ? (mx - mn) / mx : 0, v = mx / 255, d = mx - mn;
-    const h = d ? 60 * (mx === r ? ((g - b) / d + 6) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4) : 0;
-    return (sat < 0.18 && v > 0.3 && v < 0.93) || ((h <= 18 || h >= 345) && sat > 0.45 && v > 0.35 && v < 0.88);
-  };
-  const cellsOf = async (f: string | Buffer, test: (r: number, g: number, b: number) => boolean) => {
-    const d = await sharp(f).removeAlpha().resize(N, N, { fit: "fill" }).raw().toBuffer(), c = new Float32Array(G * G);
-    for (let q = 0; q < N * N; q++) if (test(d[q * 3], d[q * 3 + 1], d[q * 3 + 2])) c[Math.floor(Math.floor(q / N) / C) * G + Math.floor((q % N) / C)]++;
-    for (let k = 0; k < c.length; k++) c[k] /= C * C;
-    return c;
-  };
-  const [p, r] = [await cellsOf(out, built), await cellsOf(render, open)];
-  const side = [0, 0, 0, 0];
-  for (let y = 0; y < G; y++) for (let x = 0; x < G; x++) {
-    const c = y * G + x;
-    if (!(r[c] >= 0.7 && p[c] >= 0.5)) continue;
-    if (x < B) side[0]++; if (x >= G - B) side[1]++; if (y < B) side[2]++; if (y >= G - B) side[3]++;
-  }
-  return Math.max(...side) / (B * G);
-}
-export const MAX_BAND_INVENTED = 0.09;
 /** openLandInvented limit: above it a painting is refused (every region). */
 export const MAX_OPEN_INVENTED = 0.06;
 
@@ -1190,39 +1158,9 @@ async function surfaceMatch(i: number, j: number, px: Buffer): Promise<Buffer> {
  * the two windows instead of a hard edge.
  */
 async function unbandWindow(px: Buffer): Promise<Buffer> {
-  const L = await sharp(px, { raw: { width: WIN, height: WIN, channels: 3 } }).blur(4).raw().toBuffer();
-  const out = Buffer.from(px), R = 64, A = 4, B = 20;
-  // side: (t, k) -> pixel index, with t along the line and k across it (k = 0 at the window's edge)
-  const sides: Array<(t: number, k: number) => number> = [
-    (t, k) => t * WIN + k, (t, k) => t * WIN + (WIN - 1 - k), (t, k) => k * WIN + t, (t, k) => (WIN - 1 - k) * WIN + t,
-  ];
-  for (const at of sides) {
-    // per row: the step, and whether it is a tone step on one even surface (both sides smooth, a step a tint can make)
-    const step = [0, 1, 2].map(() => new Float32Array(WIN)), ok = new Uint8Array(WIN);
-    for (let t = 0; t < WIN; t++) {
-      let rough = 0;
-      for (let c = 0; c < 3; c++) {
-        let inner = 0, outer = 0, ii = 0, oo = 0;
-        for (let k = A; k < B; k++) {
-          const vi = L[at(t, OVERLAP + k) * 3 + c], vo = L[at(t, OVERLAP - 1 - k) * 3 + c];
-          inner += vi; outer += vo; ii += vi * vi; oo += vo * vo;
-        }
-        const n = B - A, mi = inner / n, mo = outer / n;
-        rough += Math.sqrt(Math.max(0, ii / n - mi * mi)) + Math.sqrt(Math.max(0, oo / n - mo * mo));
-        step[c][t] = mi - mo;
-      }
-      ok[t] = rough < 15 && Math.hypot(step[0][t], step[1][t], step[2][t]) < 45 ? 1 : 0;
-    }
-    const d = [0, 1, 2].map(() => new Float32Array(WIN));
-    for (let t = 0; t < WIN; t++) {
-      const lo = Math.max(0, t - R), hi = Math.min(WIN, t + R + 1);
-      const rows: number[] = [];
-      for (let u = lo; u < hi; u++) if (ok[u]) rows.push(u);
-      if (rows.length < 32) continue; // too little even surface along this stretch: left alone
-      for (let c = 0; c < 3; c++) { const v = rows.map((u) => step[c][u]).sort((x, y) => x - y); d[c][t] = v[v.length >> 1]; }
-    }
-    // smoothed along the line (±16 px), so the shift has no edges of its own
-    const sm = d.map((m) => { const o = new Float32Array(WIN); for (let t = 0; t < WIN; t++) { let s = 0, n = 0; for (let u = Math.max(0, t - 16); u < Math.min(WIN, t + 17); u++) { s += m[u]; n++; } o[t] = s / n; } return o; });
+  const out = Buffer.from(px), steps = await bandSteps(px), sides = bandSides(WIN);
+  for (let side = 0; side < 4; side++) {
+    const at = sides[side], sm = steps[side];
     for (let t = 0; t < WIN; t++) {
       const dt = [sm[0][t], sm[1][t], sm[2][t]];
       if (Math.hypot(...dt) < 2) continue;
