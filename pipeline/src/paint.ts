@@ -33,7 +33,7 @@ import { regionWindows } from "./windowplan.ts";
 const MIN_BUILDINGS_N = 10;
 /** --min-buildings: a window with this share of tree crowns is painted too (woods and parks; only fields and water stay styled). */
 const MIN_TREES = 0.1;
-import { auditContext, PED, windowClasses, windowFlaws } from "./paintaudit.ts";
+import { auditContext, crop, hsv, PED, windowClasses, windowFlaws } from "./paintaudit.ts";
 import { matchedWindow, VegetationCache } from "./vegetation.ts";
 
 const WIN = 1024, OVERLAP = 128, STRIDE = WIN - OVERLAP, T = CAMERA.tile;
@@ -139,6 +139,19 @@ interface Local {
    * checking them on their own paintings.
    */
   inventionChecks?: boolean;
+  /**
+   * Colour matching with a smooth correction field per window (8×8 cells of 128 px, toneFields) instead of one offset:
+   * a window that paints a field orange at one end and pale at the other meets each neighbour on its own tone, so wide
+   * even surfaces (fields, lawns, water) no longer show window-sized patches.
+   */
+  toneField?: boolean;
+  /**
+   * Even surfaces brought to one tone at assembly (surfaceMatch): where the render shows a field (or water) and the
+   * painting paints one there, the painting's local mean colour (blurred over ~48 px) is replaced by this RGB, its
+   * texture kept. Codex paints the same field orange in one window and pale yellow in the next (Kraków); the render
+   * gives every field one colour, so the painted map does too.
+   */
+  surfaces?: { field?: number[]; water?: number[] };
 }
 const LOCAL: Record<string, Local> = {
   "israel-center": {
@@ -325,7 +338,8 @@ const { values: args, positionals } = parseArgs({
     force: { type: "boolean", default: false },
     // repaint windows painted before this time (e.g. after a style change); runs alongside a normal paint
     older: { type: "string" },
-    assemble: { type: "boolean", default: false }, // only rebuild every art tile from the windows
+    assemble: { type: "boolean", default: false }, // only rebuild every art tile from the windows (with --near: those under these windows)
+    out: { type: "string" }, // with --assemble: write the art tiles here instead of paint/ (a preview to compare)
     j: { type: "string", default: "3" },
     model: { type: "string" },
     effort: { type: "string" },
@@ -373,6 +387,11 @@ const areaName = positionals[0] ?? "tlv-core";
 const base = join(DERIVED, areaName);
 const manifest = readJson(join(base, "manifest.json"));
 const AREA = openArea(areaName), title = AREA.title;
+// Kraków: Wieliczka's prompt, assembled with tone fields (Wieliczka's own tiles keep the single offsets)
+LOCAL.krakow ??= process.env.TONE_FIELD === "1"
+  // fields: median of 250 random Kraków windows (132 with fields); water: median of the approved pilot's Wisła (krakow-test)
+  ? { ...LOCAL.wieliczka, toneField: true, surfaces: { field: [233, 202, 140], water: [6, 117, 172] } }
+  : LOCAL.wieliczka;
 const local = LOCAL[AREA.region] ?? LOCAL[REGIONS[AREA.region].gridOf ?? ""];
 if (!local) throw new Error(`paint: no prompt for region ${AREA.region} (LOCAL in paint.ts)`);
 const OLDER = args.older ? new Date(args.older).getTime() : 0;
@@ -1122,12 +1141,188 @@ async function windowOffsets(): Promise<Map<string, number[]>> {
   return out;
 }
 
+/** Render pixel classes for surfaceMatch: the styled render's flat field and water colours. */
+const renderField = (h: number, s: number, v: number) => h >= 38 && h <= 62 && s >= 0.25 && s <= 0.6 && v >= 0.6 && v <= 0.92;
+const renderWater = (h: number, s: number) => h >= 190 && h <= 225 && s > 0.3;
+
+/** Fields and water of a window brought to local.surfaces (see there); everything else untouched. */
+async function surfaceMatch(i: number, j: number, px: Buffer): Promise<Buffer> {
+  const sf = local.surfaces;
+  if (!sf) return px;
+  const R = (await crop(await groundContext(), "render", i * STRIDE, j * STRIDE)) as Buffer;
+  const out = Buffer.from(px);
+  for (const [kind, target] of [["field", sf.field], ["water", sf.water]] as const) {
+    if (!target) continue;
+    const m = Buffer.alloc(WIN * WIN), pm = Buffer.alloc(WIN * WIN * 3);
+    let n = 0;
+    for (let p = 0; p < WIN * WIN; p++) {
+      const o = p * 3, [h, s, v] = hsv(R[o], R[o + 1], R[o + 2]), [ph, ps, pv] = hsv(px[o], px[o + 1], px[o + 2]);
+      const hit = kind === "field"
+        ? renderField(h, s, v) && ph >= 15 && ph <= 65 && ps > 0.15 && pv > 0.4
+        : renderWater(h, s) && ph >= 180 && ph <= 235 && ps > 0.2;
+      if (!hit) continue;
+      m[p] = 255; pm[o] = px[o]; pm[o + 1] = px[o + 1]; pm[o + 2] = px[o + 2]; n++;
+    }
+    if (n < 2000) continue;
+    // (a one-channel raw input comes back from sharp as three channels unless extracted)
+    const blur = (b: Buffer, ch: 1 | 3, sigma: number) => {
+      const img = sharp(b, { raw: { width: WIN, height: WIN, channels: ch } }).blur(sigma);
+      return (ch === 1 ? img.extractChannel(0) : img).raw().toBuffer();
+    };
+    const [mb, pb, soft] = await Promise.all([blur(m, 1, 48), blur(pm, 3, 48), blur(m, 1, 3)]);
+    for (let p = 0; p < WIN * WIN; p++) {
+      const w = soft[p] / 255;
+      if (w <= 0.01 || mb[p] < 8) continue;
+      const o = p * 3, k = 255 / mb[p];
+      for (let c = 0; c < 3; c++) out[o + c] = Math.max(0, Math.min(255, Math.round(out[o + c] + (target[c] - pb[o + c] * k) * w)));
+    }
+  }
+  return out;
+}
+
+/**
+ * Band steps (local.toneField): a window continues the neighbours painted before it from their 128 px edge strips in
+ * its input, and Codex keeps those strips in the neighbour's tone, then switches to its own tone with a straight step
+ * along the strip's inner edge (Kraków's fields: window-sized orange and pale squares). Per side, the step across that
+ * line is measured per row (blurred colour just inside minus just outside), its running median over ±64 rows taken
+ * (a house or road crossing the line doesn't count; a straight 128+ px tone step is never real content on this rotated
+ * grid) and the strip shifted by it, so the strip carries the window's own tone and the overlap blend fades between
+ * the two windows instead of a hard edge.
+ */
+async function unbandWindow(px: Buffer): Promise<Buffer> {
+  const L = await sharp(px, { raw: { width: WIN, height: WIN, channels: 3 } }).blur(4).raw().toBuffer();
+  const out = Buffer.from(px), R = 64, A = 4, B = 20;
+  // side: (t, k) -> pixel index, with t along the line and k across it (k = 0 at the window's edge)
+  const sides: Array<(t: number, k: number) => number> = [
+    (t, k) => t * WIN + k, (t, k) => t * WIN + (WIN - 1 - k), (t, k) => k * WIN + t, (t, k) => (WIN - 1 - k) * WIN + t,
+  ];
+  for (const at of sides) {
+    // per row: the step, and whether it is a tone step on one even surface (both sides smooth, a step a tint can make)
+    const step = [0, 1, 2].map(() => new Float32Array(WIN)), ok = new Uint8Array(WIN);
+    for (let t = 0; t < WIN; t++) {
+      let rough = 0;
+      for (let c = 0; c < 3; c++) {
+        let inner = 0, outer = 0, ii = 0, oo = 0;
+        for (let k = A; k < B; k++) {
+          const vi = L[at(t, OVERLAP + k) * 3 + c], vo = L[at(t, OVERLAP - 1 - k) * 3 + c];
+          inner += vi; outer += vo; ii += vi * vi; oo += vo * vo;
+        }
+        const n = B - A, mi = inner / n, mo = outer / n;
+        rough += Math.sqrt(Math.max(0, ii / n - mi * mi)) + Math.sqrt(Math.max(0, oo / n - mo * mo));
+        step[c][t] = mi - mo;
+      }
+      ok[t] = rough < 15 && Math.hypot(step[0][t], step[1][t], step[2][t]) < 45 ? 1 : 0;
+    }
+    const d = [0, 1, 2].map(() => new Float32Array(WIN));
+    for (let t = 0; t < WIN; t++) {
+      const lo = Math.max(0, t - R), hi = Math.min(WIN, t + R + 1);
+      const rows: number[] = [];
+      for (let u = lo; u < hi; u++) if (ok[u]) rows.push(u);
+      if (rows.length < 32) continue; // too little even surface along this stretch: left alone
+      for (let c = 0; c < 3; c++) { const v = rows.map((u) => step[c][u]).sort((x, y) => x - y); d[c][t] = v[v.length >> 1]; }
+    }
+    // smoothed along the line (±16 px), so the shift has no edges of its own
+    const sm = d.map((m) => { const o = new Float32Array(WIN); for (let t = 0; t < WIN; t++) { let s = 0, n = 0; for (let u = Math.max(0, t - 16); u < Math.min(WIN, t + 17); u++) { s += m[u]; n++; } o[t] = s / n; } return o; });
+    for (let t = 0; t < WIN; t++) {
+      const dt = [sm[0][t], sm[1][t], sm[2][t]];
+      if (Math.hypot(...dt) < 2) continue;
+      for (let k = 0; k < OVERLAP; k++) {
+        // full shift across the strip, eased over the last 8 px before the line so the shift itself leaves no edge
+        const w = Math.min(1, (OVERLAP - 0.5 - k) / 8), s = at(t, k) * 3;
+        for (let c = 0; c < 3; c++) out[s + c] = Math.max(0, Math.min(255, Math.round(out[s + c] + dt[c] * w)));
+      }
+    }
+  }
+  return out;
+}
+
+/** Cells per window side in the tone field: 128 px each, so the 128 px overlap is exactly one cell row or column. */
+const TCELLS = WIN / OVERLAP;
+/**
+ * Tone field per window (local.toneField): a correction for each of its 8×8 cells, solved over every painted window
+ * of the region so that the cells two neighbours share (the overlap) get the same mean colour, while the field stays
+ * smooth inside each window and weakly pulled toward 0. Bilinear between cell centres when applied. Cell means are
+ * cached per window (by file mtime) in data/derived/cells2-<region>.json, measured after the band-step fix.
+ */
+async function toneFields(): Promise<Map<string, Float32Array>> {
+  const N = TCELLS, NC = N * N, out = new Map<string, Float32Array>();
+  const cacheFile = join(DERIVED, `cells2-${AREA.region}${SUFFIX}.json`); // cells2: measured after unbandWindow
+  const cache: Record<string, { mt: number; m: number[] }> = existsSync(cacheFile) ? readJson(cacheFile) : {};
+  const files = new Map<string, string>();
+  for (const d of [winDir, ...SIBLINGS.map((s) => join(s, `windows${SUFFIX}`))]) {
+    if (!existsSync(d)) continue;
+    for (const f of readdirSync(d)) if (f.endsWith(".png") && !files.has(f.slice(0, -4))) files.set(f.slice(0, -4), join(d, f));
+  }
+  const means = new Map<string, number[]>();
+  let fresh = 0;
+  for (const [key, file] of files) {
+    const mt = statSync(file).mtimeMs;
+    let m = cache[key]?.mt === mt ? cache[key].m : null;
+    if (!m) { // mean colour of each 128 px cell
+      const big = await unbandWindow(await sharp(file).resize(WIN, WIN).removeAlpha().raw().toBuffer());
+      m = new Array(NC * 3).fill(0);
+      for (let y = 0; y < WIN; y++) for (let x = 0; x < WIN; x++) {
+        const s = (y * WIN + x) * 3, c = (Math.floor(y / OVERLAP) * N + Math.floor(x / OVERLAP)) * 3;
+        m[c] += big[s]; m[c + 1] += big[s + 1]; m[c + 2] += big[s + 2];
+      }
+      m = m.map((v) => Math.round((v / (OVERLAP * OVERLAP)) * 100) / 100);
+      cache[key] = { mt, m }; fresh++;
+    }
+    means.set(key, m);
+    out.set(key, new Float32Array(NC * 3));
+  }
+  for (const k of Object.keys(cache)) if (!files.has(k)) delete cache[k];
+  if (fresh) writeAtomicJson(cacheFile, cache);
+  // links between cells two windows share: [other window's field, its cell, d = mine - theirs, weight]
+  type Link = [Float32Array, number, number[], number];
+  const links = new Map<string, Link[][]>();
+  const linksOf = (k: string) => { let l = links.get(k); if (!l) links.set(k, (l = Array.from({ length: NC }, () => []))); return l; };
+  const link = (a: string, ca: number, b: string, cb: number) => {
+    const ma = means.get(a)!, mb = means.get(b)!;
+    const d = [0, 1, 2].map((c) => ma[ca * 3 + c] - mb[cb * 3 + c]);
+    // a cell where the two paintings differ in content (a house in one only) says little about tone: down-weighted
+    const w = 1 / (1 + (Math.hypot(...d) / 40) ** 2);
+    linksOf(a)[ca].push([out.get(b)!, cb, d, w]);
+    linksOf(b)[cb].push([out.get(a)!, ca, d.map((v) => -v), w]);
+  };
+  for (const k of means.keys()) {
+    const [i, j] = k.split("_").map(Number);
+    const R = `${i + 1}_${j}`, D = `${i}_${j + 1}`, RD = `${i + 1}_${j + 1}`, RU = `${i + 1}_${j - 1}`;
+    if (means.has(R)) for (let r = 0; r < N; r++) link(k, r * N + N - 1, R, r * N);
+    if (means.has(D)) for (let c = 0; c < N; c++) link(k, (N - 1) * N + c, D, c);
+    if (means.has(RD)) link(k, NC - 1, RD, 0);
+    if (means.has(RU)) link(k, N - 1, RU, (N - 1) * N);
+  }
+  const SMOOTH = 1, PULL = 0.02; // weight of each in-window neighbour cell, and of the pull toward 0
+  const keys = [...links.keys()];
+  for (let it = 0; it < 600; it++)
+    for (const k of keys) {
+      const f = out.get(k)!, ls = links.get(k)!;
+      for (let p = 0; p < NC; p++) {
+        const px = p % N, py = Math.floor(p / N);
+        let den = PULL, s0 = 0, s1 = 0, s2 = 0;
+        for (const [g, q, d, w] of ls[p]) { s0 += w * (g[q * 3] - d[0]); s1 += w * (g[q * 3 + 1] - d[1]); s2 += w * (g[q * 3 + 2] - d[2]); den += w; }
+        for (const [qx, qy] of [[px - 1, py], [px + 1, py], [px, py - 1], [px, py + 1]]) {
+          if (qx < 0 || qy < 0 || qx >= N || qy >= N) continue;
+          const q = (qy * N + qx) * 3;
+          s0 += SMOOTH * f[q]; s1 += SMOOTH * f[q + 1]; s2 += SMOOTH * f[q + 2]; den += SMOOTH;
+        }
+        f[p * 3] = s0 / den; f[p * 3 + 1] = s1 / den; f[p * 3 + 2] = s2 / den;
+      }
+    }
+  let worst = 0;
+  for (const f of out.values()) for (let p = 0; p < f.length; p++) { f[p] = Math.max(-48, Math.min(48, f[p])); worst = Math.max(worst, Math.abs(f[p])); }
+  if (out.size) console.log(`  tone fields: ${out.size} windows, largest correction ${worst.toFixed(1)}`);
+  return out;
+}
+
 /** Width (px) of the cross-fade along a seam cut through the overlap of two neighbouring windows. */
 const SEAM_FEATHER = 8;
 
 /** Rebuild art tiles: every one (all), those under the given windows (only), else those a newer window covers. */
 async function assemble(all = false, only?: Set<string>) {
-  const offsets = await windowOffsets();
+  const fields = local.toneField && process.env.TONE_CELLS !== "0" ? await toneFields() : null;
+  const offsets = fields ? new Map<string, number[]>() : await windowOffsets();
   const ramp = new Float32Array(WIN);
   // a 64 px cross-fade centred in the overlap: only as the tiny floor for corners no seam claims (below)
   const edge = (k: number) => Math.min(1, Math.max(0, (k + 0.5 - (OVERLAP - FEATHER) / 2) / FEATHER));
@@ -1141,7 +1336,24 @@ async function assemble(all = false, only?: Set<string>) {
       if (pixCache.size >= 48) pixCache.delete(pixCache.keys().next().value!);
       pixCache.set(key, (async () => {
         let px: Buffer = await sharp(winFile(i, j)).resize(WIN, WIN).removeAlpha().raw().toBuffer();
-        if (local.matchVegetation) px = await matchedWindow(await groundContext(), await vegetationCache(), i, j, px);
+        if (local.matchVegetation && !process.env.NO_MATCHVEG) px = await matchedWindow(await groundContext(), await vegetationCache(), i, j, px);
+        if (local.surfaces) px = await surfaceMatch(i, j, px);
+        if (local.toneField && process.env.UNBAND !== "0") px = await unbandWindow(px);
+        const tf = fields?.get(key);
+        if (tf) { // bilinear between cell centres, held flat beyond the outer ones
+          const at = (k: number) => { const f = Math.min(TCELLS - 1, Math.max(0, (k + 0.5) / OVERLAP - 0.5)), a = Math.min(TCELLS - 2, Math.floor(f)); return [a, f - a] as const; };
+          for (let y = 0; y < WIN; y++) {
+            const [y0, ay] = at(y);
+            for (let x = 0; x < WIN; x++) {
+              const [x0, ax] = at(x), s = (y * WIN + x) * 3;
+              const p00 = (y0 * TCELLS + x0) * 3, p01 = p00 + 3, p10 = p00 + TCELLS * 3, p11 = p10 + 3;
+              for (let c = 0; c < 3; c++) {
+                const v = (tf[p00 + c] * (1 - ax) + tf[p01 + c] * ax) * (1 - ay) + (tf[p10 + c] * (1 - ax) + tf[p11 + c] * ax) * ay;
+                px[s + c] = Math.max(0, Math.min(255, Math.round(px[s + c] + v)));
+              }
+            }
+          }
+        }
         const off = offsets.get(key);
         if (off && off.some((v) => Math.abs(v) >= 0.5))
           for (let s = 0; s < px.length; s += 3) for (let c = 0; c < 3; c++) px[s + c] = Math.max(0, Math.min(255, Math.round(px[s + c] + off[c])));
@@ -1280,7 +1492,8 @@ async function assemble(all = false, only?: Set<string>) {
     return f;
   };
 
-  mkdirSync(join(base, `paint${SUFFIX}`), { recursive: true });
+  const outDir = args.out ?? join(base, `paint${SUFFIX}`);
+  mkdirSync(outDir, { recursive: true });
   let written = 0, withdrawn: string | undefined;
   // tile -> the windows a partial tile was assembled from (a full tile uses all that cover it: not listed)
   const partialFile = join(base, `paint${SUFFIX}-partial.json`);
@@ -1295,7 +1508,8 @@ async function assemble(all = false, only?: Set<string>) {
     // (only): nothing outside the given windows is touched
     if (only && !covering.some(([i, j]) => only.has(`${i}_${j}`))) continue;
     const have = covering.filter(([i, j]) => existsSync(winFile(i, j)));
-    const tile = join(base, `paint${SUFFIX}`, `${tx}_${ty}.png`);
+    const tile = join(outDir, `${tx}_${ty}.png`);
+    if (!have.length && args.out) continue;
     if (!have.length) { // windows withdrawn: back to the render; the old tile moves aside, never deleted
       if (existsSync(tile)) {
         withdrawn ??= join(base, `paint${SUFFIX}-withdrawn`, new Date().toISOString().slice(0, 19).replace(/:/g, "-"));
@@ -1349,12 +1563,13 @@ async function assemble(all = false, only?: Set<string>) {
       if (render && fade && w >= 1e-3 && fade[d] < 1)
         for (let c = 0; c < 3; c++) out[d * 3 + c] = Math.round(out[d * 3 + c] * fade[d] + render[d * 3 + c] * (1 - fade[d]));
     }
-    await writeAtomic(sharp(out, { raw: { width: T, height: T, channels: 3 } }).png(), join(base, `paint${SUFFIX}`, `${tx}_${ty}.png`));
+    await writeAtomic(sharp(out, { raw: { width: T, height: T, channels: 3 } }).png(), tile);
+    if (args.out) { written++; continue; }
     if (partial) partialTiles[k] = used; else delete partialTiles[k];
     writeFileSync(partialFile, JSON.stringify(partialTiles));
     written++;
   }
-  writeFileSync(partialFile, JSON.stringify(partialTiles));
+  if (!args.out) writeFileSync(partialFile, JSON.stringify(partialTiles));
   vegCache?.save();
   console.log(`  assembled ${written} art tiles`);
 }
@@ -1439,6 +1654,7 @@ async function main() {
   }
   if (args.assemble) {
     const seaRef = await harmoniseSea();
+    if (args.out) return assemble(true, args.near ? new Set(wins.map(([i, j]) => `${i}_${j}`)) : undefined);
     await assemble(true);
     return writeFileSync(join(base, `paint${SUFFIX}.json`), JSON.stringify({ updated: new Date().toISOString(), seaRef }));
   }
