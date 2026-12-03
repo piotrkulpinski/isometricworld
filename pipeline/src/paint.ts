@@ -141,14 +141,13 @@ interface Local {
    */
   inventionChecks?: boolean;
   /**
-   * Colour matching with a smooth correction field per window (8×8 cells of 128 px, toneFields) instead of one offset:
-   * a window that paints a field orange at one end and pale at the other meets each neighbour on its own tone, so wide
-   * even surfaces (fields, lawns, water) no longer show window-sized patches.
+   * Band steps evened out at assembly (unbandWindow): the straight tone step Codex leaves where a continued edge strip
+   * ends. With TONE_CELLS=1 also a smooth correction field per window (8×8 cells, toneFields) instead of one offset.
    */
   toneField?: boolean;
   /**
    * Even surfaces brought to one tone at assembly (surfaceMatch): where the render shows a field (or water) and the
-   * painting paints one there, the painting's local mean colour (blurred over ~48 px) is replaced by this RGB, its
+   * painting paints one there, the painting's local mean colour (blurred over ~32 px) is replaced by this RGB, its
    * texture kept. Codex paints the same field orange in one window and pale yellow in the next (Kraków); the render
    * gives every field one colour, so the painted map does too.
    */
@@ -389,9 +388,10 @@ const base = join(DERIVED, areaName);
 const manifest = readJson(join(base, "manifest.json"));
 const AREA = openArea(areaName), title = AREA.title;
 // Kraków: Wieliczka's prompt, assembled with tone fields (Wieliczka's own tiles keep the single offsets)
-LOCAL.krakow ??= process.env.TONE_FIELD === "1"
-  // fields: median of 250 random Kraków windows (132 with fields); water: median of the approved pilot's Wisła (krakow-test)
-  ? { ...LOCAL.wieliczka, toneField: true, surfaces: { field: [233, 202, 140], water: [6, 117, 172] } }
+LOCAL.krakow ??= process.env.TONE_FIELD !== "0" // approved city-wide 2026-12-03
+  // fields: 250 random Kraków windows (132 with fields), the warmer quartile (the median looked washed out); water: the
+  // median of 67 mid-2 windows with a good stretch of bright Wisła (the pilot's sample came out dark navy)
+  ? { ...LOCAL.wieliczka, toneField: true, surfaces: { field: [236, 200, 124], water: [6, 126, 191] } }
   : LOCAL.wieliczka;
 const local = LOCAL[AREA.region] ?? LOCAL[REGIONS[AREA.region].gridOf ?? ""];
 if (!local) throw new Error(`paint: no prompt for region ${AREA.region} (LOCAL in paint.ts)`);
@@ -1126,8 +1126,10 @@ async function surfaceMatch(i: number, j: number, px: Buffer): Promise<Buffer> {
     for (let p = 0; p < WIN * WIN; p++) {
       const o = p * 3, [h, s, v] = hsv(R[o], R[o + 1], R[o + 2]), [ph, ps, pv] = hsv(px[o], px[o + 1], px[o + 2]);
       const hit = kind === "field"
-        ? renderField(h, s, v) && ph >= 15 && ph <= 65 && ps > 0.15 && pv > 0.4
-        : renderWater(h, s) && ph >= 180 && ph <= 235 && ps > 0.2;
+        // the render decides where the surface is; the painting only has to not paint something else there (trees are
+        // green, roads and paths grey), so pale field pixels count too (left out, they stayed as faint lighter patches)
+        ? renderField(h, s, v) && ph >= 10 && ph <= 72 && ps > 0.08 && pv > 0.4
+        : renderWater(h, s) && ph >= 170 && ph <= 240 && ps > 0.15;
       if (!hit) continue;
       m[p] = 255; pm[o] = px[o]; pm[o + 1] = px[o + 1]; pm[o + 2] = px[o + 2]; n++;
     }
@@ -1137,9 +1139,11 @@ async function surfaceMatch(i: number, j: number, px: Buffer): Promise<Buffer> {
       const img = sharp(b, { raw: { width: WIN, height: WIN, channels: ch } }).blur(sigma);
       return (ch === 1 ? img.extractChannel(0) : img).raw().toBuffer();
     };
-    const [mb, pb, soft] = await Promise.all([blur(m, 1, 48), blur(pm, 3, 48), blur(m, 1, 3)]);
+    const [mb, pb, soft, wide] = await Promise.all([blur(m, 1, 32), blur(pm, 3, 32), blur(m, 1, 3), blur(m, 1, 128)]);
     for (let p = 0; p < WIN * WIN; p++) {
-      const w = soft[p] / 255;
+      // fields: only open farmland (a third or more field around), not the small lots in town Codex paints as pale ground
+      const big = kind === "field" ? Math.min(1, Math.max(0, (wide[p] / 255 - 0.25) / 0.2)) : 1;
+      const w = (soft[p] / 255) * big;
       if (w <= 0.01 || mb[p] < 8) continue;
       const o = p * 3, k = 255 / mb[p];
       for (let c = 0; c < 3; c++) out[o + c] = Math.max(0, Math.min(255, Math.round(out[o + c] + (target[c] - pb[o + c] * k) * w)));
@@ -1259,7 +1263,7 @@ const SEAM_FEATHER = 8;
 
 /** Rebuild art tiles: every one (all), those under the given windows (only), else those a newer window covers. */
 async function assemble(all = false, only?: Set<string>) {
-  const fields = local.toneField && process.env.TONE_CELLS !== "0" ? await toneFields() : null;
+  const fields = local.toneField && process.env.TONE_CELLS === "1" ? await toneFields() : null; // off: barely helped once surfaces and band steps were fixed
   const offsets = fields ? new Map<string, number[]>() : await windowOffsets();
   const ramp = new Float32Array(WIN);
   // a 64 px cross-fade centred in the overlap: only as the tiny floor for corners no seam claims (below)
