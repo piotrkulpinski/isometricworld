@@ -72,7 +72,8 @@ rails or lane markings across a bridge deck.
 - Image 3 is only for style. Do not copy its buildings, layout or architecture.
 {aerialRule}{facades}{continuation}Output: one square 1024x1024 image, no text, no labels, no border, no vignette.
 
-First load each attached image FROM THIS FOLDER with the view_image tool ({files}), so the image tool sees them; use \
+First load EVERY attached image FROM THIS FOLDER with the view_image tool, one call per file, all {count} of them ({files}), so \
+the image tool sees them all; use \
 ONLY those files: never search, list or open any other file or folder (no /tmp, no other windows' files). When done, copy the final PNG to {out} and reply only with that path. If the image tool fails, refuses, or cannot see \
 the attached images, do not create that file in any other way (never copy or edit the attached images): reply only FAILED.
 `;
@@ -339,6 +340,7 @@ const { values: args, positionals } = parseArgs({
     // repaint windows painted before this time (e.g. after a style change); runs alongside a normal paint
     older: { type: "string" },
     assemble: { type: "boolean", default: false }, // only rebuild every art tile from the windows (with --near: those under these windows)
+    changed: { type: "boolean", default: false }, // with --assemble: only tiles under windows painted since they were built
     out: { type: "string" }, // with --assemble: write the art tiles here instead of paint/ (a preview to compare)
     j: { type: "string", default: "3" },
     model: { type: "string" },
@@ -652,7 +654,7 @@ async function falPaint(cwd: string, prompt: string, id: string): Promise<void> 
 function codexWindow(cwd: string, prompt: string): Promise<void> {
   const images = ["input.png", "height.png", "style.png", "trees.png", ...(args.aerial && !HYBRID ? ["aerial.png"] : []), ...REFS.map((_, k) => `ref${k + 1}.png`),
     ...(local.styleLocal ? ["style-local.png"] : [])];
-  return codex(cwd, images, prompt.replace("{files}", images.join(", ")), { model: args.model, effort: args.effort });
+  return codex(cwd, images, prompt.replace("{files}", images.join(", ")).replace("{count}", String(images.length)), { model: args.model, effort: args.effort });
 }
 
 /** Share of a window's surface at sea level (from the height pass). */
@@ -859,8 +861,10 @@ async function paintWindow(i: number, j: number) {
         attempt--; // a limit is not the window's fault: retry without using up an attempt
         continue;
       }
-      // the image tool lost the attached images (no image made, nothing billed): retry, without using up an attempt
-      if (/only 0 were available/.test(log) && ++lostImages <= 10) {
+      // the image tool lost the attached images, or Codex loaded only some of them with view_image ("requested the last
+      // 5 conversation images, but only 3 were available": Kraków south-1, Dec 2026). No image made, nothing billed:
+      // retry, without using up an attempt
+      if (/conversation images, but only \d+ were available|only 0 were available/.test(log) && ++lostImages <= 10) {
         console.warn(`  ${i}_${j}: Codex lost the attached images, retrying (${lostImages})`);
         await sleep(3_000);
         attempt--;
@@ -1184,11 +1188,12 @@ const TCELLS = WIN / OVERLAP;
  * Tone field per window (local.toneField): a correction for each of its 8×8 cells, solved over every painted window
  * of the region so that the cells two neighbours share (the overlap) get the same mean colour, while the field stays
  * smooth inside each window and weakly pulled toward 0. Bilinear between cell centres when applied. Cell means are
- * cached per window (by file mtime) in data/derived/cells2-<region>.json, measured after the band-step fix.
+ * cached per window (by file mtime) in data/derived/cells3-<region>.json, measured on the pixels assembly uses
+ * (vegetation match, surfaces, band steps).
  */
 async function toneFields(): Promise<Map<string, Float32Array>> {
   const N = TCELLS, NC = N * N, out = new Map<string, Float32Array>();
-  const cacheFile = join(DERIVED, `cells2-${AREA.region}${SUFFIX}.json`); // cells2: measured after unbandWindow
+  const cacheFile = join(DERIVED, `cells3-${AREA.region}${SUFFIX}.json`); // cells3: measured on the pixels assembly uses
   const cache: Record<string, { mt: number; m: number[] }> = existsSync(cacheFile) ? readJson(cacheFile) : {};
   const files = new Map<string, string>();
   for (const d of [winDir, ...SIBLINGS.map((s) => join(s, `windows${SUFFIX}`))]) {
@@ -1201,7 +1206,11 @@ async function toneFields(): Promise<Map<string, Float32Array>> {
     const mt = statSync(file).mtimeMs;
     let m = cache[key]?.mt === mt ? cache[key].m : null;
     if (!m) { // mean colour of each 128 px cell
-      const big = await unbandWindow(await sharp(file).resize(WIN, WIN).removeAlpha().raw().toBuffer());
+      const [i, j] = key.split("_").map(Number);
+      let big: Buffer = await sharp(file).resize(WIN, WIN).removeAlpha().raw().toBuffer();
+      if (local.matchVegetation) big = await matchedWindow(await groundContext(), await vegetationCache(), i, j, big);
+      if (local.surfaces) big = await surfaceMatch(i, j, big);
+      big = await unbandWindow(big);
       m = new Array(NC * 3).fill(0);
       for (let y = 0; y < WIN; y++) for (let x = 0; x < WIN; x++) {
         const s = (y * WIN + x) * 3, c = (Math.floor(y / OVERLAP) * N + Math.floor(x / OVERLAP)) * 3;
@@ -1209,6 +1218,7 @@ async function toneFields(): Promise<Map<string, Float32Array>> {
       }
       m = m.map((v) => Math.round((v / (OVERLAP * OVERLAP)) * 100) / 100);
       cache[key] = { mt, m }; fresh++;
+      if (fresh % 200 === 0) { writeAtomicJson(cacheFile, cache); console.log(`  tone fields: ${fresh} windows measured`); } // the first pass is long
     }
     means.set(key, m);
     out.set(key, new Float32Array(NC * 3));
@@ -1597,7 +1607,7 @@ async function main() {
   if (args.assemble) {
     const seaRef = await harmoniseSea();
     if (args.out) return assemble(true, args.near ? new Set(wins.map(([i, j]) => `${i}_${j}`)) : undefined);
-    await assemble(true);
+    await assemble(!args.changed);
     return writeFileSync(join(base, `paint${SUFFIX}.json`), JSON.stringify({ updated: new Date().toISOString(), seaRef }));
   }
   if (args.window) { // listed windows, painted directly in order (each continues those painted before it); a cutout window may sit off the grid (16.5,2.5), so no rings round it
