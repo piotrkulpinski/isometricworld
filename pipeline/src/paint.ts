@@ -1597,8 +1597,14 @@ async function assemble(all = false, only?: Set<string>) {
     // or, for a partial tile, the render showing through was re-rendered
     const used = have.map(([i, j]) => `${i}_${j}`).join(" ");
     const usedBefore = partialTiles[k] ?? covering.map(([i, j]) => `${i}_${j}`).join(" ");
+    // windows near the tile count too: one painted after the tile was built ends the fade it left towards the render
+    // (skipFade reaches SKIP_FEATHER px past a missing window, into tiles that window does not cover)
+    const near: Array<[number, number]> = [];
+    for (let j = Math.floor((ty * T - SKIP_FEATHER - WIN) / STRIDE) + 1; j * STRIDE < (ty + 1) * T + SKIP_FEATHER; j++)
+      for (let i = Math.floor((tx * T - SKIP_FEATHER - WIN) / STRIDE) + 1; i * STRIDE < (tx + 1) * T + SKIP_FEATHER; i++)
+        if (existsSync(winFile(i, j))) near.push([i, j]);
     if (!only && existsSync(tile) && !args.force && !all && used === usedBefore
-      && have.every(([i, j]) => mtime(winFile(i, j)) <= mtime(tile))
+      && near.every(([i, j]) => mtime(winFile(i, j)) <= mtime(tile))
       && !(partial && existsSync(renderFile(tx, ty)) && mtime(renderFile(tx, ty)) > mtime(tile))) continue;
     const acc = new Float32Array(T * T * 3), wsum = new Float32Array(T * T);
     // two bands: detail (pixels minus their blur) is cut along the seams; tone (the blur) fades across the whole
@@ -1734,7 +1740,10 @@ async function main() {
   if (args.window) { // listed windows, painted directly in order (each continues those painted before it); a cutout window may sit off the grid (16.5,2.5), so no rings round it
     if (existsSync(SEA) && !(await looksLikeSea(SEA))) { console.warn("  sea texture is bad, repainting it"); rmSync(SEA); }
     for (const [i, j] of wins) await paintWindow(i, j);
-    const prev = existsSync(join(base, `paint${SUFFIX}.json`)) ? readJson(join(base, `paint${SUFFIX}.json`)) : {};
+    // windows this run painted were skipped when it started (open fields): no longer skipped, or the assembly below
+    // fades their own tiles into the render (the pale boxes of the 2026-12-07 field run)
+    for (const [i, j] of wins) if (existsSync(winFile(i, j))) SKIP.delete(`${i}_${j}`);
+    const prev =existsSync(join(base, `paint${SUFFIX}.json`)) ? readJson(join(base, `paint${SUFFIX}.json`)) : {};
     const seaRef = await harmoniseSea(prev.seaRef); // the saved sea colour: nothing outside these windows changes
     await assemble(false, new Set(wins.map(([i, j]) => `${i}_${j}`)));
     writeFileSync(join(base, `paint${SUFFIX}.json`), JSON.stringify({ updated: new Date().toISOString(), seaRef }));
