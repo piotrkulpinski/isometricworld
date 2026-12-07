@@ -1268,6 +1268,115 @@ async function toneFields(): Promise<Map<string, Float32Array>> {
   return out;
 }
 
+/**
+ * Painted tone match (TONE_MATCH_PAINTED=1, off by default): neighbouring paintings give one field or lawn different
+ * yellows or greens (Kraków's Bronowice: vertical strips one window wide). Per window, on its open ground (fields and
+ * lawns), a low-frequency correction on its 8×8 cells, solved over the windows round the tiles being built so that the cells two
+ * neighbours share (the overlap) get the same mean colour of open ground, measured on those pixels only. Applied
+ * through a soft mask of the surface, so roads, roofs, water and trees keep their colour and the texture stays.
+ */
+// one class for fields and lawns: two paintings often give one field different crops (yellow in one, pale green in the
+// other), so a field/grass split never linked them (tried: Bronowice unchanged)
+type Surf = "open";
+const SURFS: Surf[] = ["open"];
+function paintedSurface(r: number, g: number, b: number): Surf | null {
+  const [h, s, v] = hsv(r, g, b);
+  if (s <= 0.15 || v <= 0.45) return null; // greys (roads, roofs, paths) and dark pixels (tree crowns, shadows)
+  return h >= 15 && h <= 150 ? "open" : null;
+}
+/** Soft masks (0..1) of the two surfaces on a window's pixels, blurred 2 px so the correction has no edge. */
+async function surfaceMasks(px: Buffer): Promise<Record<Surf, Buffer>> {
+  const m = { open: Buffer.alloc(WIN * WIN) };
+  for (let p = 0; p < WIN * WIN; p++) { const s = paintedSurface(px[p * 3], px[p * 3 + 1], px[p * 3 + 2]); if (s) m[s][p] = 255; }
+  const blur = (b: Buffer) => sharp(b, { raw: { width: WIN, height: WIN, channels: 1 } }).blur(2).extractChannel(0).raw().toBuffer();
+  return { open: await blur(m.open) };
+}
+/** Minimum surface pixels in a 128 px cell for its mean to count (of 16384). */
+const MATCH_MIN = 1500;
+async function paintedToneMatch(keys: Set<string>, pixelsOf: (i: number, j: number) => Promise<Buffer>) {
+  const N = TCELLS, NC = N * N;
+  const out = new Map<string, Record<Surf, Float32Array>>();
+  // [mean r, g, b, count] per cell and surface
+  const means = new Map<string, Record<Surf, Float32Array>>();
+  let n = 0;
+  for (const key of keys) {
+    const [i, j] = key.split("_").map(Number);
+    if (!existsSync(winFile(i, j))) continue;
+    const px = await pixelsOf(i, j), m = { open: new Float32Array(NC * 4) };
+    for (let y = 0; y < WIN; y++) for (let x = 0; x < WIN; x++) {
+      const s = (y * WIN + x) * 3, k = paintedSurface(px[s], px[s + 1], px[s + 2]);
+      if (!k) continue;
+      const c = (Math.floor(y / OVERLAP) * N + Math.floor(x / OVERLAP)) * 4;
+      m[k][c] += px[s]; m[k][c + 1] += px[s + 1]; m[k][c + 2] += px[s + 2]; m[k][c + 3]++;
+    }
+    for (const k of SURFS) for (let c = 0; c < NC; c++) { const f = m[k], cnt = f[c * 4 + 3]; if (cnt) for (let q = 0; q < 3; q++) f[c * 4 + q] /= cnt; }
+    means.set(key, m);
+    out.set(key, { open: new Float32Array(NC * 3) });
+    if (++n % 100 === 0) console.log(`  painted tone match: ${n} windows measured`);
+  }
+  let worst = 0;
+  for (const surf of SURFS) {
+    type Link = [Float32Array, number, number[], number];
+    const links = new Map<string, Link[][]>();
+    const linksOf = (k: string) => { let l = links.get(k); if (!l) links.set(k, (l = Array.from({ length: NC }, () => []))); return l; };
+    const link = (a: string, ca: number, b: string, cb: number) => {
+      const ma = means.get(a)![surf], mb = means.get(b)![surf], na = ma[ca * 4 + 3], nb = mb[cb * 4 + 3];
+      if (na < MATCH_MIN || nb < MATCH_MIN) return;
+      const d = [0, 1, 2].map((c) => ma[ca * 4 + c] - mb[cb * 4 + c]);
+      // weight: how much of the cell is open ground in both (the same ground: a difference here is tone, not content;
+      // only very large ones are let go, a house or crowns the class let through)
+      const w = (Math.min(na, nb) / (OVERLAP * OVERLAP)) / (1 + (Math.hypot(...d) / 120) ** 2);
+      linksOf(a)[ca].push([out.get(b)![surf], cb, d, w]);
+      linksOf(b)[cb].push([out.get(a)![surf], ca, d.map((v) => -v), w]);
+    };
+    for (const k of means.keys()) {
+      const [i, j] = k.split("_").map(Number), R = `${i + 1}_${j}`, D = `${i}_${j + 1}`;
+      if (means.has(R)) for (let r = 0; r < N; r++) link(k, r * N + N - 1, R, r * N);
+      if (means.has(D)) for (let c = 0; c < N; c++) link(k, (N - 1) * N + c, D, c);
+    }
+    const SMOOTH = 0.5, PULL = 0.02;
+    const ks = [...links.keys()];
+    for (let it = 0; it < 600; it++)
+      for (const k of ks) {
+        const f = out.get(k)![surf], ls = links.get(k)!;
+        for (let p = 0; p < NC; p++) {
+          const x = p % N, y = Math.floor(p / N);
+          let den = PULL, s0 = 0, s1 = 0, s2 = 0;
+          for (const [g, q, d, w] of ls[p]) { s0 += w * (g[q * 3] - d[0]); s1 += w * (g[q * 3 + 1] - d[1]); s2 += w * (g[q * 3 + 2] - d[2]); den += w; }
+          for (const [qx, qy] of [[x - 1, y], [x + 1, y], [x, y - 1], [x, y + 1]]) {
+            if (qx < 0 || qy < 0 || qx >= N || qy >= N) continue;
+            const q = (qy * N + qx) * 3;
+            s0 += SMOOTH * f[q]; s1 += SMOOTH * f[q + 1]; s2 += SMOOTH * f[q + 2]; den += SMOOTH;
+          }
+          f[p * 3] = s0 / den; f[p * 3 + 1] = s1 / den; f[p * 3 + 2] = s2 / den;
+        }
+      }
+    for (const r of out.values()) { const f = r[surf]; for (let p = 0; p < f.length; p++) { f[p] = Math.max(-60, Math.min(60, f[p])); worst = Math.max(worst, Math.abs(f[p])); } }
+  }
+  console.log(`  painted tone match: ${out.size} windows, largest correction ${worst.toFixed(1)}`);
+  return out;
+}
+/** Adds a window's painted tone match: each surface's cell field, bilinear between cell centres, through its soft mask. */
+async function applyToneMatch(px: Buffer, corr: Record<Surf, Float32Array>) {
+  const masks = await surfaceMasks(px), N = TCELLS;
+  const at = (k: number) => { const f = Math.min(N - 1, Math.max(0, (k + 0.5) / OVERLAP - 0.5)), a = Math.min(N - 2, Math.floor(f)); return [a, f - a] as const; };
+  for (let y = 0; y < WIN; y++) {
+    const [y0, ay] = at(y);
+    for (let x = 0; x < WIN; x++) {
+      const p = y * WIN + x, [x0, ax] = at(x), s = p * 3;
+      for (const surf of SURFS) {
+        const w = masks[surf][p] / 255;
+        if (w <= 0.01) continue;
+        const tf = corr[surf], p00 = (y0 * N + x0) * 3, p01 = p00 + 3, p10 = p00 + N * 3, p11 = p10 + 3;
+        for (let c = 0; c < 3; c++) {
+          const v = (tf[p00 + c] * (1 - ax) + tf[p01 + c] * ax) * (1 - ay) + (tf[p10 + c] * (1 - ax) + tf[p11 + c] * ax) * ay;
+          px[s + c] = Math.max(0, Math.min(255, Math.round(px[s + c] + v * w)));
+        }
+      }
+    }
+  }
+}
+
 /** Width (px) of the cross-fade along a seam cut through the overlap of two neighbouring windows. */
 const SEAM_FEATHER = 8;
 
@@ -1323,11 +1432,23 @@ async function assemble(all = false, only?: Set<string>) {
             }
           }
         }
+        const tc = toneMatch?.get(key);
+        if (tc) await applyToneMatch(px, tc);
         return px;
       })());
     }
     return pixCache.get(key)!;
   };
+  // painted tone match (off by default): measured on the pixels above, then the cache is emptied so tiles get the corrected ones
+  let toneMatch: Map<string, Record<Surf, Float32Array>> | null = null;
+  if (process.env.TONE_MATCH_PAINTED === "1") {
+    const keys = new Set<string>();
+    if (only) for (const k of only) { const [i, j] = k.split("_").map(Number); for (let dj = -2; dj <= 2; dj++) for (let di = -2; di <= 2; di++) keys.add(`${i + di}_${j + dj}`); }
+    else for (const f of readdirSync(winDir)) if (f.endsWith(".png")) keys.add(f.slice(0, -4));
+    const measured = await paintedToneMatch(keys, windowPixels);
+    pixCache.clear();
+    toneMatch = measured;
+  }
 
   /** a window's tone: its pixels blurred (σ 24 px), cached like windowPixels */
   const lowCache = new Map<string, Promise<Buffer>>();
