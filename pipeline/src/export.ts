@@ -40,7 +40,7 @@
  *
  * Tile (x, y) at zoom z covers global art pixels [x·512·2^(8-z), …); z = 8 is 1:1.
  */
-import { isCarFree, isOneway, roadLanes, roadWidth } from "./roadspec.ts";
+import { isCarFree, isOneway, isPedestrianised, roadLanes, roadWidth } from "./roadspec.ts";
 import { createHash } from "node:crypto";
 import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
@@ -545,8 +545,83 @@ async function exportLayer(layer: string, sources: Map<Key, string>) {
  * Without `fg` (a mine's levels) only the renderer's masks are used, with the render's pixels.
  */
 const FG_MIN_Z = 5;
+/**
+ * Painted tiles' foreground: the painting's own pixels (the render's would show as a box of other colours around
+ * every vehicle). Its mask: the render's BUILDINGS (not its crowns: the painter draws its own trees, which never match
+ * them), grown by up to this many px where the painting overhangs the model (its pixel differs from the render's,
+ * never onto the paving), plus the painting's own tree crowns (isCrown), so vehicles pass under the painted trees.
+ */
+const FG_PAINT_GROW = 8;
+/** a pixel of vegetation green (hue 50–138: not copper roofs, ~150), saturated enough to be a crown or lawn */
+const isVeg = (r: number, g: number, b: number) => {
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn;
+  if (!d || mx === 0 || d / mx < 0.22) return false;
+  const h = (mx === r ? ((g - b) / d + 6) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4) * 60;
+  return h >= 50 && h <= 138;
+};
+
+/** a painted tree crown: vegetation green and darker than the painted lawns (value ~0.69; crowns ~0.39) */
+const isCrown = (r: number, g: number, b: number) => Math.max(r, g, b) < 140 && isVeg(r, g, b);
+
+/**
+ * Painted map tiles of a region with a foreground layer (life.foreground), for the traffic: the export keeps them in
+ * `paintedArt` so road and track samples there take their cover from the painting (paintedCover) and the viewer
+ * draws vehicles over them in the painted style (data file "painted").
+ */
+let paintedArt = new Map<Key, string>();
+/** preset paintedForeground (with life.foreground): vehicles over painted tiles as described above */
+const PAINTED_FG = () => { const r = REGIONS[activeRegion()]; return !!r.life?.foreground && r.look === "styled" && styleOf(r.style).paintedForeground; };
+const paintedPx = new Map<Key, Promise<Buffer>>();
+/**
+ * On a painted tile: is a vehicle standing at art pixel (x, y) mostly under painted tree crowns? The share of its
+ * screen box (half width `rx` px, `up` px above the ground point for its height, a few below) that is crown green;
+ * hidden from COVERED on, so a tram fades out before it breaks into slivers between the crowns.
+ * null: not on a painted tile here.
+ */
+const COVERED = 0.4;
+async function paintedCover(x: number, y: number, rx = 6, up = 8, covered = COVERED): Promise<boolean | null> {
+  const tx = Math.floor(x / CAMERA.tile), ty = Math.floor(y / CAMERA.tile), k = key(tx, ty), f = paintedArt.get(k);
+  if (!f || f === REMOTE || !existsSync(f)) return null;
+  let px = paintedPx.get(k);
+  if (!px) {
+    px = sharp(f).removeAlpha().resize(CAMERA.tile, CAMERA.tile).raw().toBuffer();
+    paintedPx.set(k, px);
+    if (paintedPx.size > 64) paintedPx.delete(paintedPx.keys().next().value!);
+  }
+  const b = await px, lx = Math.round(x - tx * CAMERA.tile), ly = Math.round(y - ty * CAMERA.tile);
+  let n = 0, g = 0;
+  for (let dy = -up; dy <= 3; dy++) for (let dx = -rx; dx <= rx; dx++) {
+    const xx = lx + dx, yy = ly + dy;
+    if (xx < 0 || yy < 0 || xx >= CAMERA.tile || yy >= CAMERA.tile) continue;
+    const o = (yy * CAMERA.tile + xx) * 3;
+    n++; if (isCrown(b[o], b[o + 1], b[o + 2])) g++;
+  }
+  return n > 0 && g / n >= covered;
+}
+
+/** Grow a 1-channel mask by r px (square max filter, separable). */
+function growMask(m: Buffer, size: number, r: number) {
+  const tmp = Buffer.alloc(m.length), out = Buffer.alloc(m.length);
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    let v = 0;
+    for (let d = Math.max(0, x - r); d <= Math.min(size - 1, x + r); d++) if (m[y * size + d] > v) v = m[y * size + d];
+    tmp[y * size + x] = v;
+  }
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    let v = 0;
+    for (let d = Math.max(0, y - r); d <= Math.min(size - 1, y + r); d++) if (tmp[d * size + x] > v) v = tmp[d * size + x];
+    out[y * size + x] = v;
+  }
+  return out;
+}
+
+/**
+ * `painted` (preset paintedForeground, in place of `fg`): the map's painted tiles. Every render tile with the
+ * renderer's mask gets the render's pixels, except where a painting is shown: there the painting's pixels and a mask
+ * fitted to it (FG_PAINT_GROW).
+ */
 async function exportForeground(renders: Map<Key, string>, layer = "fg", minZ = FG_MIN_Z,
-  fg?: { colours: Map<Key, string>; terrainU: (e: number, n: number) => number | null }) {
+  fg?: { colours: Map<Key, string>; terrainU: (e: number, n: number) => number | null }, painted?: Map<Key, string>) {
   const root = join(OUT, "tiles", layer), st = (state.layers[layer] ??= { sources: {}, hashes: {} }), produced = new Set<string>();
   index[layer] = {};
   const maskOf = (file: string) => file.replace(/\/render\/([^/]+)$/, "/fg/$1");
@@ -570,7 +645,8 @@ async function exportForeground(renders: Map<Key, string>, layer = "fg", minZ = 
     for (let j = 0; j < SPLIT; j++) for (let i = 0; i < SPLIT; i++) {
       grids.push(edgeTag((tx * SPLIT + i) * TS, (ty * SPLIT + j) * TS) || "in");
     }
-    stampOf.set(k, hash(s.mask ? `fg1:${sourceHash(s.colour)}:${sourceHash(s.mask)}:${grids.join(",")}@${ENC()}`
+    const paint = painted?.get(k), over = paint && paint !== REMOTE && existsSync(paint) ? `:paint3-${FG_PAINT_GROW}:${sourceHash(paint)}` : "";
+    stampOf.set(k, hash(s.mask ? `fg1:${sourceHash(s.colour)}:${sourceHash(s.mask)}:${grids.join(",")}${over}@${ENC()}`
       : `fgh1:${sourceHash(s.colour)}:${sourceHash(s.height!)}:${hash(deckMask(tx, ty) ?? "")}:${grids.join(",")}@${ENC()}`));
   }
   const pubHash = (z: number, x: number, y: number) => st.hashes[`${z}/${x}_${y}`];
@@ -585,9 +661,25 @@ async function exportForeground(renders: Map<Key, string>, layer = "fg", minZ = 
         if (!pubHash(NATIVE_Z - 1, tx, ty)) return Buffer.alloc(A * A * 4); // nothing tall there
         return sharp(await readTile(layer, NATIVE_Z - 1, tx, ty)).ensureAlpha().resize(A, A, { kernel: "lanczos3" }).raw().toBuffer();
       }
-      const rgb = await sharp(s.colour).removeAlpha().resize(A, A, { fit: "fill" }).raw().toBuffer();
+      const paint = painted?.get(k), own = paint && paint !== REMOTE && existsSync(paint) ? paint : null;
+      const rgb = await sharp(own ?? s.colour).removeAlpha().resize(A, A, { fit: "fill" }).raw().toBuffer();
       const mask = s.mask ? await sharp(s.mask).extractChannel(0).raw().toBuffer()
         : await heightMask(s.height!, tx, ty, fg!.terrainU, deckMask(tx, ty));
+      if (own) { // buildings only, grown where the painting overhangs them
+        const ren = await sharp(s.colour).removeAlpha().raw().toBuffer();
+        for (let p = 0; p < A * A; p++) if (isVeg(ren[p * 3], ren[p * 3 + 1], ren[p * 3 + 2])) mask[p] = 0;
+        const grown = growMask(mask, A, FG_PAINT_GROW);
+        for (let p = 0; p < A * A; p++) {
+          if (grown[p] <= mask[p]) continue;
+          const d = (Math.abs(rgb[p * 3] - ren[p * 3]) + Math.abs(rgb[p * 3 + 1] - ren[p * 3 + 1]) + Math.abs(rgb[p * 3 + 2] - ren[p * 3 + 2])) / 3;
+          if (d > 40 && !isVeg(rgb[p * 3], rgb[p * 3 + 1], rgb[p * 3 + 2])) mask[p] = grown[p];
+        }
+        // the painting's crowns, with their ink outline (1 px)
+        const crowns = Buffer.alloc(A * A);
+        for (let p = 0; p < A * A; p++) if (isCrown(rgb[p * 3], rgb[p * 3 + 1], rgb[p * 3 + 2])) crowns[p] = 255;
+        const outlined = growMask(crowns, A, 1);
+        for (let p = 0; p < A * A; p++) if (outlined[p] > mask[p]) mask[p] = outlined[p];
+      }
       const out = Buffer.alloc(A * A * 4);
       for (let p = 0; p < A * A; p++) { out[p * 4] = rgb[p * 3]; out[p * 4 + 1] = rgb[p * 3 + 1]; out[p * 4 + 2] = rgb[p * 3 + 2]; out[p * 4 + 3] = mask[p]; }
       for (let j = 0; j < SPLIT; j++) for (let i = 0; i < SPLIT; i++) {
@@ -1073,6 +1165,8 @@ async function exportRoads(areas: string[], heights: Heights) {
   const seen = new Set<number>(); // areas overlap (the pilot lies inside tlv-core): each OSM way once
   let occluded = 0, total = 0, fallback = 0;
   const terrainU = terrainSampler(areas), ends = bridgeEndsOf(areas);
+  // preset carFreePaving: the streets the ground draws as pedestrian paving carry no simulated cars either
+  const region = REGIONS[activeRegion()], carFree = region.look === "styled" && styleOf(region.style).carFreePaving ? isPedestrianised : isCarFree;
   for (const a of areas) {
     const f = join(RAW, a, "roads.json");
     if (!existsSync(f)) continue;
@@ -1087,7 +1181,7 @@ async function exportRoads(areas: string[], heights: Heights) {
     for (const el of els) el.nodes.forEach((n: number, i: number) => use.set(n, (use.get(n) ?? 0) + (i === 0 || i === el.nodes.length - 1 ? 2 : 1)));
     for (const el of els) {
       const t = el.tags ?? {};
-      const cls = isCarFree(t) ? 6 : CLS[String(t.highway).replace("_link", "")] ?? 5;
+      const cls = carFree(t) ? 6 : CLS[String(t.highway).replace("_link", "")] ?? 5;
       const width = roadWidth(t);
       // bridges: on the deck the render builds (bridges.ts), from the whole way's ends, by arc length
       const line: Array<[number, number]> = el.geometry.map((p: any) => { const e = ecefToEnu(llhToEcef(p.lat, p.lon, 0)); return [e[0], e[1]]; });
@@ -1106,11 +1200,13 @@ async function exportRoads(areas: string[], heights: Heights) {
             const j = start + i, ud = deck ? deck.at(deck.cum[j] + (deck.cum[j + 1] - deck.cum[j]) * f2, e0[0], e0[1]) : terrainU(e0[0], e0[1]);
             const u = ud !== null && Number.isFinite(ud) ? ud : null;
             if (u === null) fallback++;
-            const { e, vis: seen } = await placePoint(heights, lat, lon, u);
+            const { e, vis: seen, x: px, y: py } = await placePoint(heights, lat, lon, u);
             // every region's foreground layer covers them under trees and behind houses (only bridges still hide
-            // them, below)
-            const vis = 1;
-            total++;
+            // them, below); on painted tiles (preset paintedForeground) it covers houses only, and they fade out
+            // under the painted crowns
+            const crown = paintedArt.size ? await paintedCover(px, py) : null;
+            const vis = crown ? 0 : 1;
+            total++; occluded += 1 - vis;
             samples.push(Math.round(e[0] * 10) / 10, Math.round(e[1] * 10) / 10, Math.round(e[2] * 10) / 10, vis);
             cover.push(seen);
           }
@@ -1306,7 +1402,9 @@ async function exportTrains(areas: string[], heights: Heights) {
         const [e0, n0] = latLonEnu(lat, lon), ground = terrainU(e0, n0);
         const ud = deck ? deck.at(cum + d * f, e0, n0) : ground;
         const p = await placePoint(heights, lat, lon, ud !== null && Number.isFinite(ud) ? ud : null);
-        const vis = tunnel || edgeDistance(p.x, p.y) < (EDGE0 + EDGE1) / 2 || roofed(p.x, p.y) ? 0 : p.vis;
+        // painted tiles: see exportRoads; a tram's box: ~2.5 m wide, ~3.5 m tall (art px: 0.25 m, heights × 2.8)
+        const crown = paintedArt.size ? await paintedCover(p.x, p.y, 7, 12, 0.25) : null; // trams: fade sooner
+        const vis = tunnel || edgeDistance(p.x, p.y) < (EDGE0 + EDGE1) / 2 || roofed(p.x, p.y) ? 0 : crown === null ? p.vis : crown ? 0 : 1;
         total++; hidden += 1 - vis;
         samples.push(Math.round(p.e[0] * 10) / 10, Math.round(p.e[1] * 10) / 10, Math.round(p.e[2] * 10) / 10, vis);
       }
@@ -1631,6 +1729,12 @@ async function main() {
   }
   const heights = new Heights(areas.map((a) => join(DERIVED, a, "height")));
   lap("setup");
+  if (PAINTED_FG()) {
+    // painted tiles as the map shows them: a cutout (landmark) composed over the painting wins
+    paintedArt = new Map([...art, ...[...cut].filter(([k, f]) => f !== REMOTE && existsSync(f.replace(`/${CUT_DIR}/`, `/${PAINT_DIR}/`)))]);
+    // the viewer draws vehicles over these art tiles in the painted style (traffic.ts paintedAt)
+    if (paintedArt.size) writeData("painted", JSON.stringify([...paintedArt.keys()].sort()));
+  }
   await exportRoads(areas, heights); // first: the bridge decks are drawn into the painted tiles
   lap("roads");
   await exportTrains(areas, heights);
@@ -1643,7 +1747,8 @@ async function main() {
     lap("map layer");
     await exportLayer("photo", photo);
     lap("photo layer");
-    await exportForeground(photo, "fg", FG_MIN_Z, { colours: new Map([...photo, ...art, ...cut]), terrainU: terrainSampler(areas) });
+    if (PAINTED_FG()) await exportForeground(photo, "fg", FG_MIN_Z, undefined, paintedArt.size ? paintedArt : art);
+    else await exportForeground(photo, "fg", FG_MIN_Z, { colours: new Map([...photo, ...art, ...cut]), terrainU: terrainSampler(areas) });
     if (mineLevels.length) await exportMine(mineLevels);
     if (REGIONS[activeRegion()].effects?.fly) await exportHeights(photo);
     for (const layer of Object.keys(index)) writeData(`tiles-${layer}`, JSON.stringify(index[layer]));
@@ -1672,7 +1777,7 @@ async function main() {
     airport: REGIONS[activeRegion()].airport ?? null, areas: areas.map((a) => ({ id: a, title: AREAS[a]?.title })),
     layers: { photo: photo.size, art: art.size }, attributions: [...attributions],
     format: FORMAT,
-    files: { "tiles-map": dataFile("tiles-map"), "tiles-photo": dataFile("tiles-photo"), "tiles-fg": dataFile("tiles-fg"), borders: dataFile("borders"), labels: dataFile("labels"), roads: dataFile("roads"), trains: dataFile("trains"), cranes: dataFile("cranes"), airport: dataFile("airport"), ...(mineLevels.length || (PARTIAL && dataFile("mine")) ? { mine: dataFile("mine") } : {}), ...(REGIONS[activeRegion()].effects?.fly ? { "tiles-height": dataFile("tiles-height") } : {}), ...(effects.search ? { search: dataFile("search") } : {}) },
+    files: { "tiles-map": dataFile("tiles-map"), "tiles-photo": dataFile("tiles-photo"), "tiles-fg": dataFile("tiles-fg"), borders: dataFile("borders"), labels: dataFile("labels"), roads: dataFile("roads"), trains: dataFile("trains"), cranes: dataFile("cranes"), airport: dataFile("airport"), ...(mineLevels.length || (PARTIAL && dataFile("mine")) ? { mine: dataFile("mine") } : {}), ...(REGIONS[activeRegion()].effects?.fly ? { "tiles-height": dataFile("tiles-height") } : {}), ...(effects.search ? { search: dataFile("search") } : {}), ...(paintedArt.size ? { painted: dataFile("painted") } : {}) },
     previews,
   }, null, 2);
   if (state.data["world.json"] !== hash(world)) {

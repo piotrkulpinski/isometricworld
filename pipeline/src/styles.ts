@@ -140,6 +140,17 @@ export interface StylePreset {
    *  overlaps), each touching its trunk's foot: `alpha`, and a soft edge `blur` (m) (page/ground.ts). null: the soft
    *  contact shadows under paths. */
   treeShadow: { alpha: number; blur: number } | null;
+  /** Streets closed to ordinary traffic (roadspec isPedestrianised: a motor ban, an old-town living street for
+   *  permit holders, residents or deliveries only) drawn as pedestrian paving, not as asphalt; false: as roads. */
+  carFreePaving: boolean;
+  /** Historic and religious buildings (OSM historic, heritage, church/castle/palace…, place_of_worship, start_date
+   *  before 1945; BDOT10k churches) never get the glass tower (3) or office (5) façade: stone (2) for churches,
+   *  castles and palaces, old plaster (0) for the rest; false: the façade the height and function give. */
+  historicFacades: boolean;
+  /** Vehicles over painted tiles (with life.foreground; export.ts): the foreground layer takes the painting's pixels
+   *  and a mask fitted to its buildings and crowns, cars and trams fade out under painted crowns, and the viewer draws
+   *  them in the painted style; false: the foreground from the render's mask for every region (export.ts). */
+  paintedForeground: boolean;
   /** Lessons from AI repaints of the render (Stuttgart): the ground in the painted house style (green gardens and
    *  parks, one dark asphalt with an ink kerb line, kerb shadows, bold markings, rounded inside corners; ponds with a
    *  shore path; runways with markings and lights, mown grass strips; tracks on shared gravel beds with bold rails,
@@ -233,6 +244,9 @@ const OFF: StylePreset = {
   pathInk: false,
   gardens: false,
   treeShadow: null,
+  carFreePaving: false,
+  historicFacades: false,
+  paintedForeground: false,
   repaint: false,
   ink: { strength: 0.75, from: 0.35, to: 1.2, ao: 0.38 },
   roofFloor: 0,
@@ -323,6 +337,12 @@ export const STYLES = {
     streetFurniture: true,
     closedLines: true,
     roofDetail: true,
+    // Kraków's Old Town and Kazimierz: living streets for permit holders only (strefa ograniczonego ruchu)
+    carFreePaving: true,
+    // Wawel (a 45 m tower got the glass tower façade), Dębniki's Salesian church, Old Town tenements as offices
+    historicFacades: true,
+    // Kraków's painted tiles: vehicles behind the painted buildings and crowns, in the painted style
+    paintedForeground: true,
     // crisper: lines from smaller creases and darker, deeper corners
     ink: { strength: 0.9, from: 0.2, to: 0.75, ao: 0.55 },
   }),
