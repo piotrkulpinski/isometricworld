@@ -119,6 +119,10 @@ const homeOnly = () => ({
 		'astro:build:done': ({ dir }) => {
 			if (!SITE.homeOnly) return;
 			for (const p of ['authors', 'blog', 'og/pages']) rmSync(new URL(p, dir), { recursive: true, force: true });
+			// social cards: the home page's and those of the site's own cities, not every city of web/public/og
+			const keep = new Set([`${SITE.homeOg}.jpg`, ...Object.keys(CITIES).filter((c) => SITE.regions.includes(CITIES[c].region)).map((c) => `${c}.jpg`)]);
+			const og = new URL('og/', dir);
+			if (existsSync(og)) for (const f of readdirSync(og)) if (f.endsWith('.jpg') && !keep.has(f)) rmSync(new URL(f, og));
 		},
 	},
 });
