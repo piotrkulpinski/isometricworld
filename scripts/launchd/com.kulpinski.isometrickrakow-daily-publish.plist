@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Daily upload of the krakow region to isometrickrakow.com at 04:00 (the Mini runs on Europe/Warsaw time).
+     Install, pause and remove: docs/hosting-isometrickrakow.md, "Daily upload". -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.kulpinski.isometrickrakow-daily-publish</string>
+  <!-- through ssh to localhost: macOS privacy settings keep GUI LaunchAgents (zsh, bash) out of /Volumes/Storage,
+       where data/ lives; an ssh session may write there (key auth, BatchMode: never prompts) -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/ssh</string>
+    <string>-o</string><string>BatchMode=yes</string>
+    <string>-o</string><string>ConnectTimeout=30</string>
+    <string>localhost</string>
+    <string>/bin/zsh /Users/admin/Sites/isometricworld/scripts/daily-publish-isometrickrakow.sh</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>0</integer></dict>
+  <key>StandardOutPath</key><string>/Users/admin/Library/Logs/isometrickrakow-daily-publish.launchd.log</string>
+  <key>StandardErrorPath</key><string>/Users/admin/Library/Logs/isometrickrakow-daily-publish.launchd.log</string>
+  <key>ProcessType</key><string>Background</string>
+</dict>
+</plist>
