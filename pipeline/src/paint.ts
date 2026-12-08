@@ -28,6 +28,7 @@ import { areaPois } from "./pois.ts";
 import { applyRegistration, register } from "./register.ts";
 import { codex } from "./codex.ts";
 import { lowDisk } from "./diskguard.ts";
+import { REGIONS } from "./places.ts";
 import { regionWindows } from "./windowplan.ts";
 /** --min-buildings: a window with this many buildings (≥ 40 m² each) is painted whatever its share (a hamlet's edge). */
 const MIN_BUILDINGS_N = 10;
@@ -213,9 +214,11 @@ const base = join(DERIVED, areaName);
 const manifest = readJson(join(base, "manifest.json"));
 const AREA = openArea(areaName), title = AREA.title;
 // what differs per region in the prompt, the tree species sheet and the local style reference (pipeline/style/,
-// painted once with Codex) and the facades the render can't know: regions/<id>/paint.ts
+// painted once with Codex) and the facades the render can't know: regions/<id>/paint.ts (a region drawn on another's
+// grid, places.ts gridOf, without its own: that region's)
 type PaintModule = { LOCAL: PaintLocal; FACADES?: Facade[] };
-const PAINT = await regionModule<PaintModule>(AREA.region, "paint.ts");
+const PAINT = await regionModule<PaintModule>(AREA.region, "paint.ts")
+  ?? (REGIONS[AREA.region].gridOf ? await regionModule<PaintModule>(REGIONS[AREA.region].gridOf!, "paint.ts") : null);
 if (!PAINT?.LOCAL) throw new Error(`paint: no prompt for region ${AREA.region} (LOCAL in regions/${AREA.region}/paint.ts)`);
 const local = {
   ...PAINT.LOCAL, trees: join(PIPELINE, "style", PAINT.LOCAL.trees),

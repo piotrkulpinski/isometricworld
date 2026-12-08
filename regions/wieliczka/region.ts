@@ -14,7 +14,7 @@ export default defineRegion({
     municipalities: ["Wieliczka", "Kraków"],
     credits: [
       "Map data © OpenStreetMap contributors · Opracowano na podstawie materiałów państwowego zasobu geodezyjnego i kartograficznego (GUGiK)",
-      "Buildings: GUGiK 3D models, BDOT10k, OSM · Roofs: GUGiK orthophoto · Terrain: GUGiK NMT, Copernicus DEM © DLR, Airbus DS · Trees: GUGiK NMPT",
+      "Buildings: GUGiK 3D models, BDOT10k, OSM · Roofs: GUGiK orthophoto · Terrain: GUGiK NMT, Copernicus DEM © DLR, Airbus DS · Trees: GUGiK NMPT · Painted with AI",
       "Salt mine: W. Hondius 1645 (public domain), facts from M.P. 1994/424 and open publications",
     ],
     osmExtract: "https://download.geofabrik.de/europe/poland/malopolskie-latest.osm.pbf",
@@ -67,12 +67,7 @@ export default defineRegion({
   },
   cities: {
     wieliczka: { title: "Wieliczka", center: [49.9825, 20.0585], widthM: 2000 },
-    krakow: {
-      title: "Kraków", center: [50.0585, 19.9365], widthM: 1600,
-      // Kraków's view has no salt mine, and Kraków was made by Piotr Kulpiński
-      sources: [OSM, GUGIK, DEM],
-      madeBy: { slug: "piotr-kulpinski", name: "Piotr Kulpiński" },
-    },
+    // Kraków is a region of its own on this grid: regions/krakow/
   },
   site: {
     painted: false,

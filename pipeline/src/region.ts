@@ -21,6 +21,13 @@ import type { StyleName, StylePreset } from "./styles.ts";
 
 export interface Region {
   title: string;
+  /**
+   * A region drawn on another region's grid (`gridOf`: same origin, heading and heights, so that region's areas,
+   * renders and paintings serve it unchanged). REGION=<this id> on any CLI gives it the grid region's areas whose
+   * names match the regex `areas` (areas.ts): Kraków's city map out of the Wieliczka region's Kraków areas.
+   */
+  gridOf?: string;
+  areas?: string;
   /** ENU origin. Fixed forever once tiles exist: changing it moves every tile of the region. */
   origin: { lat: number; lon: number; h: number };
   /** Compass bearing the camera looks toward (pick it diagonal to the main street grid). */
@@ -160,6 +167,16 @@ export interface Region {
     add?: Array<[number, number, number, number]>;
     /** Box [s, w, n, e] the relations are cut to (a mountain beyond the height pass's range stays out). */
     clip?: [number, number, number, number];
+    /**
+     * Keep only what lies west of this line, [lat, lon] points ordered south to north (a road: Kraków's S7 eastern
+     * bypass); beyond its ends it runs on due north and due south. The outline's cut edge follows the line.
+     */
+    westOf?: Array<[number, number]>;
+    /**
+     * The outline itself, committed: a JSON file of [lat, lon] rings in the region's folder (instead of `relations`, whose
+     * OSM geometry changes with every extract). The map's edge, the region's borders and export's tile cut follow it.
+     */
+    ring?: string;
   };
 }
 

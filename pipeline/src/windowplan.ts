@@ -15,7 +15,7 @@ import { AREAS, openArea } from "./areas.ts";
 import { activeRegion, CAMERA, enuToPixel } from "./camera.ts";
 import { REGIONS } from "./places.ts";
 import { insideRing, outlineEdgeDistance, outlinePixels } from "./outline.ts";
-import { DATA, DERIVED, readJson } from "./paths.ts";
+import { DATA, DERIVED, REGIONS_DIR, readJson } from "./paths.ts";
 
 const WIN = 1024, STRIDE = 896, T = CAMERA.tile;
 /** Smaller buildings are sheds, garages and allotment arbours: they don't make a window worth painting. */
@@ -109,7 +109,7 @@ export function regionWindows(area: string): Map<string, WindowInfo> {
     let stamp = names.map((a) => [join(DERIVED, a, "scene"), join(DERIVED, a, "manifest.json")].map((f) => existsSync(f) ? statSync(f).mtimeMs : 0).join("/")).join(" ");
     const file = join(DATA, "windowplan", `${region}.json`);
     const ol = REGIONS[region].outline;
-    stamp += ` outline ${JSON.stringify(ol ?? null)}`; // a new outline changes "inside"
+    stamp += ` outline ${JSON.stringify(ol ?? null)}${ol?.ring ? ` ${statSync(join(REGIONS_DIR, region, ol.ring)).mtimeMs}` : ""}`; // a new outline changes "inside"
     if (existsSync(file)) {
       const saved = readJson(file);
       if (saved.stamp === stamp && saved.minM2 === MIN_M2 && saved.version === VERSION) { cache.set(region, new Map(Object.entries(saved.windows))); openArea(area); return cache.get(region)!; }

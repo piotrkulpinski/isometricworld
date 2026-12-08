@@ -4,6 +4,7 @@
 // requests that each add a region do not conflict.)
 export { default as brussels } from "./brussels/region.ts";
 export { default as israelCenter } from "./israel-center/region.ts";
+export { default as krakow } from "./krakow/region.ts";
 export { default as munich } from "./munich/region.ts";
 export { default as stuttgart } from "./stuttgart/region.ts";
 export { default as tbilisiNorth } from "./tbilisi-north/region.ts";

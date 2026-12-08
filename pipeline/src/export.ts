@@ -46,12 +46,12 @@ import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSy
 import { join, relative, resolve } from "node:path";
 import sharp from "sharp";
 import { AREAS, groundH, areaPolygon, inside, insideDistance, openArea, tileInShape } from "./areas.ts";
-import { outlineEdgeDistance, outlinePixels } from "./outline.ts";
+import { clipWestOf, outlineEdgeDistance, outlineLatLon, outlinePixels } from "./outline.ts";
 import * as outlineModule from "./outline.ts";
 import { CAMERA, activeRegion, axes, camera, ecefToEnu, enuHeight, enuToLlh, enuToPixel, llhToEcef, llhToPixel } from "./camera.ts";
 import { HOSTING } from "./hosting.ts";
 import { DATA, DERIVED, RAW, WEB_CACHE, WEB_STATE, readJson } from "./paths.ts";
-import { CITIES, REGIONS } from "./places.ts";
+import { CITIES, REGIONS, type Region } from "./places.ts";
 import { readHeights } from "./heights.ts";
 import { FILTERS, localOsm } from "./osmlocal.ts";
 import { airportNetwork } from "./airport.ts";
@@ -1023,12 +1023,15 @@ async function exportCranes(areas: string[], heights: Heights) {
 }
 
 /** a boundary relation's outer rings on the terrain, in art pixels [y, x] */
-async function relationRings(heights: Heights, el: any) {
+async function relationRings(heights: Heights, el: any, edge?: Region["outline"]) {
   const ways: Array<Array<[number, number]>> = el.members
     .filter((m: any) => m.type === "way" && m.role === "outer" && m.geometry)
     .map((m: any) => m.geometry.map((p: any) => [p.lat, p.lon]));
   const out = [];
-  for (const ring of stitch(ways)) {
+  // `edge`: a region whose outline is cut (outline.westOf) or committed (outline.ring) draws that edge as its border
+  const cut = edge?.westOf, own = !!(edge?.ring || cut);
+  const rings = edge?.ring ? outlineLatLon()! : stitch(ways).map((r) => cut ? clipWestOf(r, cut) : r);
+  for (const ring of own ? rings.filter((r) => r.length > 2) : rings) {
     const pts: Array<[number, number]> = [];
     for (const [lat, lon] of ring) {
       const { x, y } = await onGround(heights, lat, lon);
@@ -1043,7 +1046,7 @@ async function exportBorders(heights: Heights) {
   const raw = readJson(join(RAW, "boundaries", `${activeRegion()}.json`));
   const feats = [];
   for (const el of raw.elements) {
-    const out = await relationRings(heights, el);
+    const out = await relationRings(heights, el, REGIONS[activeRegion()].outline);
     feats.push({ id: el.id, name: el.tags.name, name_en: el.tags["name:en"], rings: out, label: labelPoint(out) });
   }
   writeData("borders", JSON.stringify(feats));
@@ -1679,6 +1682,15 @@ async function main() {
   const photo = new Map<Key, string>(), art = new Map<Key, string>(), cut = new Map<Key, string>(); // cut: cutout.ts landmarks
   const attributions = new Set<string>();
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  // a region cut along a road or given a committed outline (outline.westOf, .ring): art tiles wholly beyond its outline are left out (not exported,
+  // indexed or uploaded), so the map ends at the cut instead of carrying blank faded tiles
+  const cutAway = (tx: number, ty: number) => {
+    const o = REGIONS[activeRegion()].outline;
+    if (!o?.westOf && !o?.ring) return false;
+    const T = CAMERA.tile;
+    for (let j = 0; j <= 16; j++) for (let i = 0; i <= 16; i++) if (outlineEdgeDistance([tx * T + (i * T) / 16, ty * T + (j * T) / 16], 1) > 0) return false;
+    return true;
+  };
   for (const a of areas) {
     const dir = join(DERIVED, a);
     const m = readJson(join(dir, "manifest.json"));
@@ -1687,6 +1699,7 @@ async function main() {
       if (!existsSync(join(dir, layer))) continue;
       for (const f of readdirSync(join(dir, layer)).filter((f) => f.endsWith(".png"))) {
         const [tx, ty] = parse(f.replace(".png", ""));
+        if (cutAway(tx, ty)) continue;
         const d = insideDistance([(tx + 0.5) * CAMERA.tile, (ty + 0.5) * CAMERA.tile], outlines[areas.indexOf(a)]);
         if (d < (depth.get(`${layer}:${tx}_${ty}`) ?? -1)) continue;
         depth.set(`${layer}:${tx}_${ty}`, d);
