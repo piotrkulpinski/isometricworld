@@ -9,6 +9,10 @@
  *                                                   # as published
  *   npm run export -- tbilisi-north --partial --drop-outside   # also leave out published tiles outside the region's
  *                                                   # outline (after an outline is added or moved)
+ *   WEB_CACHE=data/web-preview npm run export -- wieliczka --paint-tag krakow-pilot-2
+ *                                                   # a preview: the areas' paint-<tag>/ (paint.ts --tag) instead of
+ *                                                   # paint/, into a separate cache (copy data/web there first to
+ *                                                   # start from it); refuses the real cache
  *
  * All areas must belong to one region. Only files that differ from what is published (R2) are
  * written, into the local cache data/web/regions/<region>/ (served by `npm run dev` over production;
@@ -39,7 +43,7 @@
 import { isCarFree, isOneway, roadLanes, roadWidth } from "./roadspec.ts";
 import { createHash } from "node:crypto";
 import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join, relative, resolve } from "node:path";
 import sharp from "sharp";
 import { AREAS, groundH, areaPolygon, inside, insideDistance, openArea, tileInShape } from "./areas.ts";
 import { outlineEdgeDistance, outlinePixels } from "./outline.ts";
@@ -56,6 +60,7 @@ import { fetchPublishedState, stateHash } from "./webstate.ts";
 import { setSiteBlockers, sitePlan } from "../page/sites.ts";
 import { styleOf } from "./styles.ts";
 import { heightMask } from "./fgmask.ts";
+import { lowDiskThrottled } from "./diskguard.ts";
 
 const TS = 512;                  // web tile size
 const SPLIT = CAMERA.tile / TS;  // web tiles per art tile edge
@@ -228,6 +233,9 @@ let SCOPE: number[][] | null = null;
 const SCOPE_MARGIN = 1024 + 16;
 /** --partial: tiles whose source is not on this machine keep their published pixels (sources map to REMOTE) */
 const PARTIAL = process.argv.includes("--partial");
+/** --paint-tag <tag>: take each area's paint-<tag>/ (an experiment, paint.ts --tag) instead of paint/ */
+const PAINT_TAG = (() => { const i = process.argv.indexOf("--paint-tag"); return i > 0 ? process.argv[i + 1] : undefined; })();
+const PAINT_DIR = PAINT_TAG ? `paint-${PAINT_TAG}` : "paint", CUT_DIR = PAINT_TAG ? `cutout-${PAINT_TAG}` : "cutout";
 const REMOTE = "<published>";
 const hash = (b: Buffer | string) => createHash("sha1").update(b).digest("hex").slice(0, 10);
 const pendingFile = () => join(WEB_CACHE, `${activeRegion()}.state.json`);
@@ -362,6 +370,9 @@ async function exportLayer(layer: string, sources: Map<Key, string>) {
   const produced = new Set<string>(); // "z/x_y" of every tile of this export
   const save = async (rgb: Buffer, z: number, x: number, y: number, stamp: string) => {
     const buf = await encode(rgb);
+    // out of disk: stop before this tile enters the state, so a rerun encodes it and everything after it
+    const low = lowDiskThrottled();
+    if (low) { checkpoint(true); throw new Error(`export STOPPED: ${low}. The state is saved; free space and run again to resume.`); }
     const id = `${z}/${x}_${y}`, file = join(root, `${z}`, `${x}`, `${y}.${FORMAT}`);
     st.hashes[id] = hash(buf);
     st.sources[id] = stamp;
@@ -439,7 +450,7 @@ async function exportLayer(layer: string, sources: Map<Key, string>) {
       continue;
     }
     // a cutout tile laid on a painted tile (cutout.ts) is painted too: it gets the bridge decks
-    const painted = layer === "map" && (file.includes("/paint/") || (file.includes("/cutout/") && existsSync(file.replace("/cutout/", "/paint/"))));
+    const painted = layer === "map" && (file.includes(`/${PAINT_DIR}/`) || (file.includes(`/${CUT_DIR}/`) && existsSync(file.replace(`/${CUT_DIR}/`, `/${PAINT_DIR}/`))));
     const src = sourceHash(file);
     for (let j = 0; j < SPLIT; j++)
       for (let i = 0; i < SPLIT; i++) {
@@ -1041,7 +1052,7 @@ const latLonEnu = (lat: number, lon: number): [number, number] => { const e = ec
 async function keyMasks(areas: string[], only: (key: any) => boolean = () => true) {
   const masks: Array<{ x: number; y: number; sx: number; sy: number; mw: number; mh: number; a: Buffer }> = [];
   for (const area of areas) {
-    const f = join(DERIVED, area, "cutouts.json");
+    const f = join(DERIVED, area, PAINT_TAG ? `cutouts-${PAINT_TAG}.json` : "cutouts.json");
     if (!existsSync(f)) continue;
     for (const c of readJson(f)) {
       if (!c.key || !only(c.key)) continue;
@@ -1529,7 +1540,8 @@ let lapAt = Date.now();
 const lap = (stage: string) => { console.log(`  [${((Date.now() - lapAt) / 1000).toFixed(1)} s ${stage}]`); lapAt = Date.now(); };
 
 async function main() {
-  const names = process.argv.slice(2).filter((a) => !a.startsWith("--"));
+  const names = process.argv.slice(2).filter((a, i, all) => !a.startsWith("--") && all[i - 1] !== "--paint-tag");
+  if (PAINT_TAG && resolve(WEB_CACHE) === resolve(DATA, "web")) throw new Error("--paint-tag: set WEB_CACHE to a preview folder (e.g. data/web-preview), never the real cache");
   // region names expand to the areas its live map was built from, else all of its areas
   const asked: string[] = [];
   for (const n of names.length ? names : ["tlv-core"]) {
@@ -1573,7 +1585,7 @@ async function main() {
     const dir = join(DERIVED, a);
     const m = readJson(join(dir, "manifest.json"));
     (m.attributions as string[]).flatMap((s) => s.split(";")).map((s) => s.trim()).filter(Boolean).forEach((s) => attributions.add(s));
-    for (const [layer, map] of [["render", photo], ["cutout", cut], ["paint", art]] as const) {
+    for (const [layer, map] of [["render", photo], [CUT_DIR, cut], [PAINT_DIR, art]] as const) {
       if (!existsSync(join(dir, layer))) continue;
       for (const f of readdirSync(join(dir, layer)).filter((f) => f.endsWith(".png"))) {
         const [tx, ty] = parse(f.replace(".png", ""));

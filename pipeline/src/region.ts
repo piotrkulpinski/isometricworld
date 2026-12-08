@@ -273,6 +273,48 @@ export interface PaintLocal {
   inventionChecks?: boolean;
   /** false: no OSM points of interest named in the prompt (pois.ts; Tel Aviv was painted without them) */
   pois?: boolean;
+  /**
+   * Optional second style reference: the house style of image 3 applied to this region's architecture (a file of
+   * pipeline/style/). Attached as the last image; regions without it get exactly the prompt and inputs they had before.
+   */
+  styleLocal?: string;
+  /** Extra rules for the geometry section of the prompt (one "- …" line each, ending in a newline). */
+  rules?: string;
+  /**
+   * Refuse paintings that break the ground map (paintaudit.ts windowFlaws), repainting up to 3 times and keeping the
+   * least flawed: m² of asphalt or of cars, stalls and shopfronts on pedestrian ground (OSM plazas, paving and
+   * car-free streets), and the share of buildings painted brick or tile red where the render isn't red.
+   */
+  groundChecks?: {
+    pedAsphalt: number; pedObjects: number; redWalls: number;
+    /** red walls count only from this many red cells (~m²): a few red roofs in a window of fields are no flaw */
+    redMinCells?: number;
+    /** attempt 2 is kept up to this score (1 = the limits above): the third image only for clear failures */
+    marginal?: number;
+  };
+  /**
+   * The render's cast-shadow colour (style preset castShadow): divided out of shadowed pedestrian ground in the
+   * painter's input, so a shadowed pedestrian street no longer looks like an asphalt road to the model.
+   */
+  liftShadows?: number[];
+  /**
+   * At assembly, bring each window's grass and tree crowns to the render's hue, saturation and value on the same
+   * cells (vegetation.ts), so the painting and the styled map around it read as one. Statistics are pooled over the
+   * 3×3 windows around each one (quiet seams) and cached in windows<-tag>-vegetation.json.
+   */
+  matchVegetation?: boolean;
+  /**
+   * Band steps evened out at assembly (unbandWindow): the straight tone step Codex leaves where a continued edge strip
+   * ends. With TONE_CELLS=1 also a smooth correction field per window (8×8 cells, toneFields) instead of one offset.
+   */
+  toneField?: boolean;
+  /**
+   * Even surfaces brought to one tone at assembly (surfaceMatch): where the render shows a field (or water) and the
+   * painting paints one there, the painting's local mean colour (blurred over ~32 px) is replaced by this RGB, its
+   * texture kept. Codex paints the same field orange in one window and pale yellow in the next (Kraków); the render
+   * gives every field one colour, so the painted map does too.
+   */
+  surfaces?: { field?: number[]; water?: number[] };
 }
 /** A facade the render can't know, named in the prompt of the windows it falls in (regions/<id>/paint.ts FACADES). */
 export type Facade = { name: string; lat: number; lon: number; facade: string };
