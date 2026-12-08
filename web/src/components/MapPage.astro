@@ -4,11 +4,14 @@ import { CITIES, REGIONS } from "../../../pipeline/src/places.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { HOSTING } from "../../../pipeline/src/hosting.ts";
 import { cityAuthors } from "../authors.ts";
+import { linkify, siteConfig } from "../../../pipeline/src/site.ts";
+import Icons from "./Icons.astro";
 declare const __WEB_CACHE__: string; // data/web/, injected by astro.config.mjs
 interface Props { city: string; home?: boolean }
 interface Preview { file: string; lqip: string }
 interface World { files?: Record<string, string>; previews?: Record<string, { land: Preview; port: Preview }> }
 const { city, home = false } = Astro.props;
+const site = siteConfig();
 const c = CITIES[city], region = REGIONS[c.region];
 // map data comes from R2 (same-origin /regions in dev): start its downloads with the HTML, not after the script
 const tilesOrigin = import.meta.env.DEV ? "" : HOSTING.origin;
@@ -23,23 +26,24 @@ async function loadWorld(): Promise<World> {
     return r.ok ? await r.json() : {};
   } catch { return {}; }
 }
-const world = await loadWorld();
-const preload = world.files ? [world.files["tiles-map"], world.files.borders].filter(Boolean) : ["tiles.json", "borders.json"];
+// SITE_LIVE_DATA: nothing from the build's world.json; the preview is filled from the live one below
+const world: World = site.liveData ? {} : await loadWorld();
+const preload = site.liveData ? [] : world.files ? [world.files["tiles-map"], world.files.borders].filter(Boolean) : ["tiles.json", "borders.json"];
 const pv = world.previews?.[city];
-const title = home ? "IsometricCity.com" : `${c.title} Isometric City Map · IsometricCity.com`;
-const description = home ? "An isometric city map from open data."
+const title = home ? site.name : `${c.title} Isometric City Map · ${site.name}`;
+const description = home ? (site.home ? site.description : "An isometric city map from open data.")
   : `${c.title}, ${region.country}, as an isometric city map: every building, street and tree from open data. Pan, zoom and watch the traffic.`;
 const makers = cityAuthors(city);
 // crawlers need absolute URLs: site comes from SITE_DOMAIN (astro.config.mjs)
-const site = Astro.site ?? Astro.url;
-const pageUrl = new URL(Astro.url.pathname.replace(/(.)\/$/, "$1"), site).href, ogImage = new URL(`/og/${home ? "index" : city}.jpg`, site).href;
+const base = Astro.site ?? Astro.url;
+const pageUrl = new URL(Astro.url.pathname.replace(/(.)\/$/, "$1"), base).href, ogImage = new URL(`/og/${home ? site.homeOg : city}.jpg`, base).href;
 const jsonLd = {
   "@context": "https://schema.org", "@type": "Map", name: `${c.title} isometric city map`, description, url: pageUrl,
   image: { "@type": "ImageObject", url: ogImage, caption: `${c.title}, isometric city map` },
   spatialCoverage: { "@type": "Place", name: `${c.title}, ${region.country}`,
     geo: { "@type": "GeoCoordinates", latitude: c.center[0], longitude: c.center[1] } },
   creator: makers.map((m) => ({ "@type": "Person", name: m.name, url: m.url })),
-  isPartOf: { "@type": "WebSite", name: "IsometricCity.com", url: new URL("/", site).href },
+  isPartOf: { "@type": "WebSite", name: site.name, url: new URL("/", base).href },
   creditText: region.credits.join(" · "),
 };
 ---
@@ -47,10 +51,7 @@ const jsonLd = {
 <html lang="en">
 	<head>
 		<meta charset="utf-8" />
-		<link rel="icon" href="/favicon.ico" sizes="48x48" />
-		<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-		<link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-		<link rel="manifest" href="/site.webmanifest" />
+		<Icons />
 		<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 		<meta name="theme-color" content="#0e0f12" />
 		<meta name="color-scheme" content="dark" />
@@ -61,7 +62,7 @@ const jsonLd = {
 		<meta name="description" content={description} />
 		{/* social cards: web/public/og/<city>.jpg, made by pipeline/src/og.ts from the published tiles */}
 		<meta property="og:type" content="website" />
-		<meta property="og:site_name" content="IsometricCity.com" />
+		<meta property="og:site_name" content={site.name} />
 		<meta property="og:title" content={title} />
 		<meta property="og:description" content={description} />
 		<link rel="canonical" href={pageUrl} />
@@ -69,7 +70,7 @@ const jsonLd = {
 		<meta property="og:image" content={ogImage} />
 		<meta property="og:image:width" content="1200" />
 		<meta property="og:image:height" content="630" />
-		<meta property="og:image:alt" content={home ? "IsometricCity.com, an isometric city map from open data" : `${c.title}, isometric city map`} />
+		<meta property="og:image:alt" content={home ? `${site.name}, an isometric city map from open data` : `${c.title}, isometric city map`} />
 		<meta name="twitter:card" content="summary_large_image" />
 		<meta name="twitter:title" content={title} />
 		<meta name="twitter:description" content={description} />
@@ -81,6 +82,18 @@ const jsonLd = {
 	<body data-city={city} data-region={c.region}>
 		<div id="map"></div>
 		<div id="corner-buttons"></div>
+		{site.liveData && (
+			/* the same opening view, its files named by the live world.json (inline script below) */
+			<div id="preview" aria-hidden="true" data-world={`${data}/world.json`}>
+				<div class="frame">
+					<div class="lqip"></div>
+					<picture>
+						<source media="(max-aspect-ratio: 5/4)" type="image/avif" />
+						<img alt="" fetchpriority="high" decoding="async" />
+					</picture>
+				</div>
+			</div>
+		)}
 		{pv && (
 			/* the opening view as one image (and a blurred inline version until it loads); map.ts fades it out
 			   once the tiles are in. Laid out like the viewer opens the city: full width, centred vertically. */
@@ -97,6 +110,20 @@ const jsonLd = {
 		<script is:inline>
 			// a deep link (#@x,y,z, #metro, ?at=) opens somewhere else: no preview
 			if (/^#(@|metro)/.test(location.hash) || new URLSearchParams(location.search).has("at")) document.getElementById("preview")?.remove();
+			// SITE_LIVE_DATA: the city's preview as the live world.json names it (preloaded above)
+			(() => {
+				const el = document.getElementById("preview"), url = el?.dataset.world;
+				if (!url) return;
+				const base = url.replace(/\/data\/world\.json$/, ""), city = document.body.dataset.city;
+				fetch(url).then((r) => r.json()).then((w) => {
+					const pv = w.previews?.[city];
+					if (!pv || !el.isConnected) return el.remove();
+					el.style.setProperty("--lqip-land", `url(${pv.land.lqip})`);
+					el.style.setProperty("--lqip-port", `url(${pv.port.lqip})`);
+					el.querySelector("source").srcset = `${base}/${pv.port.file}`;
+					el.querySelector("img").src = `${base}/${pv.land.file}`;
+				}).catch(() => el.remove());
+			})();
 		</script>
 		<footer id="credits"></footer>
 		<!-- the map's text alternative: what a screen reader (and a crawler) gets instead of the canvas -->
@@ -104,12 +131,16 @@ const jsonLd = {
 			<h1>{c.title} isometric city map</h1>
 			<p>{c.title}, {region.country}, drawn as one isometric illustration you can pan and zoom: every building, street and
 				tree where it really is, built from open data, with simulated traffic on top.</p>
-			{makers.length > 0 && <p>Made by {makers.map((m, i) => <>{i > 0 && ", "}<a href={`/authors/${m.slug}`}>{m.name}</a></>)}.</p>}
+			{/* a site of its own (SITE_MAKERS, SITE_HOME_ONLY) has no author pages or posts: its own makers line, no links */}
+			{site.makers ? <p set:html={site.makers.split(" · ").map(linkify).join(" · ") + "."} />
+				: makers.length > 0 && <p>Made by {makers.map((m, i) => <>{i > 0 && ", "}<a href={`/authors/${m.slug}`}>{m.name}</a></>)}.</p>}
 			<p>Sources: {region.credits.join(" · ")}</p>
-			<ul>
-				<li><a href="/blog/how-isometric-city-maps-are-built">How the isometric city maps are built</a></li>
-				<li><a href="/">All cities</a></li>
-			</ul>
+			{!site.homeOnly && (
+				<ul>
+					<li><a href="/blog/how-isometric-city-maps-are-built">How the isometric city maps are built</a></li>
+					<li><a href="/">All cities</a></li>
+				</ul>
+			)}
 		</section>
 		<!-- video mode (?video or V): big credit line above the area social apps cover with their UI -->
 		<div id="video-credit">{region.credits.map((line, i) => <>{i > 0 && <br />}{line}</>)}</div>

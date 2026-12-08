@@ -1,0 +1,192 @@
+---
+/** The city picker at / (when SITE_HOME is unset, pipeline/src/site.ts): every city as a card (its opening view, its makers and its data sources), A to Z, with a search; a card opens /<city-slug>. */
+import { CITIES, REGIONS, citySite, type Link } from "../../../pipeline/src/places.ts";
+import { DEM, OSM } from "../../../pipeline/src/region.ts";
+import { existsSync, readFileSync } from "node:fs";
+import { HOSTING } from "../../../pipeline/src/hosting.ts";
+import { cityAuthors } from "../authors.ts";
+import Bar from "./Bar.astro";
+import { siteCities, siteConfig } from "../../../pipeline/src/site.ts";
+import "../styles/site.css";
+declare const __WEB_CACHE__: string;
+/** the cities this site serves (SITE_REGIONS; all by default) */
+const served = siteCities(siteConfig());
+interface Preview { file: string; lqip: string }
+interface World { previews?: Record<string, { land: Preview; port: Preview }> }
+
+const tilesOrigin = import.meta.env.DEV ? "" : HOSTING.origin;
+async function loadWorld(region: string): Promise<World> {
+  const local = `${__WEB_CACHE__}regions/${region}/data/world.json`;
+  if (import.meta.env.DEV && existsSync(local)) return JSON.parse(readFileSync(local, "utf8"));
+  try {
+    const r = await fetch(`${HOSTING.origin}/regions/${region}/data/world.json?build=${Date.now()}`);
+    return r.ok ? await r.json() : {};
+  } catch { return {}; }
+}
+
+// makers (web/src/authors.ts) and source links (regions/<id>/region.ts `site`), as in the map footer
+/** a city's makers, each linking to their author page */
+const makers = (city: string): Link[] => cityAuthors(city).map((a) => ({ text: a.name, href: `/authors/${a.slug}` }));
+
+const worlds = Object.fromEntries(await Promise.all(
+  [...new Set(served.map((s) => CITIES[s].region))].map(async (r) => [r, await loadWorld(r)] as const)));
+/** cities built with this project and hosted by their makers: the card opens their site in a new tab */
+const EXTERNAL = [
+  { slug: "bratislava", title: "Bratislava", country: "Slovakia", href: "https://bratislava.jantursky.com/",
+    image: "/og/bratislava.jpg", lqip: undefined, people: makers("bratislava"), sources: [OSM, DEM], painted: false },
+];
+const cards = [...served.map((slug) => [slug, CITIES[slug]] as const).map(([slug, c]) => {
+  const region = REGIONS[c.region], pv = worlds[c.region]?.previews?.[slug]?.land;
+  return {
+    slug, title: c.title, country: region.country, href: `/${slug}`,
+    image: pv ? `${tilesOrigin}/regions/${c.region}/${pv.file}` : `/og/${slug}.jpg`, lqip: pv?.lqip,
+    people: makers(slug), sources: citySite(slug).sources, painted: citySite(slug).painted,
+  };
+}), ...(siteConfig().regions.length ? [] : EXTERNAL).map((c) => ({ ...c, external: true }))] as { href: string; external?: boolean; slug: string; title: string; country: string;
+  image: string; lqip?: string; people: Link[]; sources: Link[]; painted: boolean }[];
+const host = (href: string) => new URL(href).host;
+
+// A to Z by city name; the search matches the name, the country and the makers, accents ignored
+const fold = (t: string) => t.normalize("NFD").replace(/\p{M}/gu, "").replace(/ł/g, "l").replace(/Ł/g, "L").toLowerCase();
+const sorted = [...cards].sort((a, b) => a.title.localeCompare(b.title, "en"));
+const site = Astro.site ?? Astro.url;
+const ogImage = new URL("/og/index.jpg", site).href;
+const DESCRIPTION = "Isometric city maps of real cities, built from open data: every building, street and tree where it really is. Pan, zoom and watch the traffic.";
+const jsonLd = {
+  "@context": "https://schema.org", "@type": "WebSite", name: "IsometricCity.com", alternateName: "Isometric Cities",
+  url: new URL("/", site).href, description: DESCRIPTION,
+  hasPart: sorted.map((c) => ({ "@type": "Map", name: `${c.title} isometric city map`, url: new URL(c.href, site).href })),
+};
+---
+
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<link rel="icon" href="/favicon.ico" sizes="48x48" />
+		<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+		<link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+		<link rel="manifest" href="/site.webmanifest" />
+		<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+		<meta name="theme-color" content="#0e0f12" />
+		<meta name="color-scheme" content="dark" />
+		<title>Isometric Cities: City Maps from Open Data · IsometricCity.com</title>
+		<meta name="description" content={DESCRIPTION} />
+		<link rel="canonical" href={new URL("/", site).href} />
+		<meta property="og:type" content="website" />
+		<meta property="og:site_name" content="IsometricCity.com" />
+		<meta property="og:title" content="Isometric Cities · IsometricCity.com" />
+		<meta property="og:description" content={DESCRIPTION} />
+		<script type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
+		<meta property="og:image" content={ogImage} />
+		<meta property="og:image:width" content="1200" />
+		<meta property="og:image:height" content="630" />
+		<meta name="twitter:card" content="summary_large_image" />
+		{!import.meta.env.DEV && <script is:inline defer src="/p/s.js" id="pianjs" data-hit-endpoint="/p/v" data-event-endpoint="/p/e" data-session-endpoint="/p/k"></script>}
+	</head>
+	<body class="home">
+		<Bar />
+		<header class="hero">
+			<h1>Isometric maps of real cities</h1>
+			<p>Every building, street and tree from open data. Pick one and scroll around.</p>
+		</header>
+		<div class="search">
+			<input id="q" type="search" placeholder="Search cities" aria-label="Search cities" autocomplete="off" spellcheck="false" />
+		</div>
+		<main id="cards">
+			{sorted.map((c) => (
+				<article class="card" data-q={fold([c.title, c.slug, c.country, ...c.people.map((p) => p.text)].join(" "))}>
+					<a class="cover" href={c.href} aria-label={c.external ? `Open ${c.title} on ${host(c.href)} (new tab)` : `Open ${c.title}`}
+						{...(c.external ? { target: "_blank", rel: "noopener" } : {})}>
+						<div class={c.lqip ? "img" : "img og"} style={c.lqip ? `background-image: url(${c.lqip})` : undefined}>
+							<img src={c.image} alt={`${c.title}, isometric city map`} loading="lazy" decoding="async" />
+							{c.external && <span class="badge">External site ↗</span>}
+							<div class="label">
+								<h2>{c.title}{c.external && <span class="ext" aria-hidden="true"> ↗</span>}</h2>
+								<p class="country">{c.country}</p>
+							</div>
+						</div>
+					</a>
+					<div class="body">
+						{c.people.length > 0 && (
+							<p class="made">Made by {c.people.map((p, i) => <>{i > 0 && (i === c.people.length - 1 ? " with " : ", ")}{p.href ? <a href={p.href}>{p.text}</a> : p.text}</>)}</p>
+						)}
+						<ul class="sources">
+							{c.sources.map((s) => <li title={s.text}>{s.href ? <a href={s.href}>{s.text}</a> : s.text}</li>)}
+							{c.painted && <li>Painted with AI</li>}
+						</ul>
+					</div>
+				</article>
+			))}
+			<p class="none" id="none" hidden>No city matches.</p>
+		</main>
+		<footer>
+			<div class="in"><span><a href="/authors">Authors</a> · Data credits on each card and on every map.</span><span>You might also like <a href="https://exploreeconomy.com/">exploring economies</a>.</span></div>
+		</footer>
+
+		<script is:inline>
+			(() => {
+				const q = document.getElementById("q"), none = document.getElementById("none"), cards = [...document.querySelectorAll(".card")];
+				const fold = (t) => t.normalize("NFD").replace(/\p{M}/gu, "").replace(/ł/g, "l").replace(/Ł/g, "L").toLowerCase().trim();
+				const apply = () => {
+					const words = fold(q.value).split(/\s+/).filter(Boolean);
+					let shown = 0;
+					for (const c of cards) { const hit = words.every((w) => c.dataset.q.includes(w)); c.hidden = !hit; shown += hit; }
+					none.hidden = shown > 0;
+				};
+				q.addEventListener("input", apply);
+				q.addEventListener("keydown", (e) => {
+					if (e.key === "Escape") { q.value = ""; apply(); }
+					if (e.key === "Enter") { const first = cards.find((c) => !c.hidden); first?.querySelector("a.cover")?.click(); }
+				});
+				document.addEventListener("keydown", (e) => {
+					if (e.key === "/" && document.activeElement !== q) { e.preventDefault(); q.focus(); }
+				});
+				apply();
+			})();
+		</script>
+
+		<style is:global>
+			/* only on the home page (body.home); the shared look is in styles/site.css */
+			.home .hero, .home .search, .home main { max-width: var(--w); margin: 0 auto; padding-left: max(16px, env(safe-area-inset-left)); padding-right: max(16px, env(safe-area-inset-right)); }
+			.home .hero { padding-top: 40px; padding-bottom: 24px; }
+			.home .hero h1 { margin: 0; font-size: clamp(28px, 5vw, 40px); }
+			.home .hero p { margin: 10px 0 0; color: var(--muted); font-size: 16px; line-height: 1.5; }
+			.home .search { padding-bottom: 24px; }
+			.home .search input { width: 100%; max-width: 360px; box-sizing: border-box; height: 40px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--line);
+				background: var(--card); color: var(--text); font: inherit; font-size: 15px; outline: none; transition: border-color 0.15s, box-shadow 0.15s; }
+			.home .search input::placeholder { color: var(--muted); }
+			.home .search input:focus { border-color: var(--line-hover); box-shadow: 0 0 0 3px rgba(138, 180, 255, 0.15); }
+			.home main { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; padding-bottom: 64px; }
+			.home .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; display: flex; flex-direction: column;
+				transition: border-color 0.15s ease; }
+			.home .card[hidden] { display: none; }
+			.home .none { color: var(--muted); margin: 0; }
+			.home .card:hover { border-color: var(--line-hover); }
+			.home .cover { display: block; }
+			.home .img { position: relative; aspect-ratio: 5 / 4; background: #1b1d22 center / cover; overflow: hidden; border-bottom: 1px solid var(--line); }
+			.home .img img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform 0.4s ease; }
+			.home .card:hover .img img { transform: scale(1.03); }
+			/* no published preview yet: the social card, cropped past its baked-in title and credits */
+			.home .img.og img { object-position: 100% 50%; transform: scale(1.45); transform-origin: 75% 45%; }
+			.home .card:hover .img.og img { transform: scale(1.5); }
+			.home .badge { position: absolute; top: 12px; right: 12px; padding: 3px 8px; border-radius: 6px; background: rgba(14, 15, 18, 0.8);
+				border: 1px solid rgba(255, 255, 255, 0.14); color: var(--text); font-family: var(--mono); font-size: 11px; backdrop-filter: blur(6px); }
+			/* the city's name over the bottom of its picture, on a dark fade */
+			.home .label { position: absolute; left: 0; right: 0; bottom: 0; padding: 48px 16px 14px; pointer-events: none;
+				background: linear-gradient(to bottom, rgba(14, 15, 18, 0), rgba(14, 15, 18, 0.55) 45%, rgba(14, 15, 18, 0.88)); }
+			.home .label h2 { margin: 0; font-size: 22px; color: #fff; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.6); }
+			.home .country { margin: 2px 0 0; color: rgba(255, 255, 255, 0.72); font-size: 14px; text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6); }
+			.home .label .ext { color: rgba(255, 255, 255, 0.72); font-weight: 400; }
+			.home .body { padding: 14px 16px 16px; display: flex; flex-direction: column; gap: 10px; }
+			.home .made { margin: 0; font-size: 14px; color: var(--muted); }
+			.home .sources { list-style: none; margin: 0; padding: 10px 0 0; border-top: 1px solid var(--line); font-family: var(--mono); font-size: 11px;
+				line-height: 1.7; color: var(--muted); }
+			/* one credit per line, cut with … where it's too long (the full text in its tooltip and on the map) */
+			.home .sources li { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+			/* credits stay quiet: same grey as plain text, blue only on hover */
+			.home .sources a { color: var(--muted); text-decoration: underline; text-decoration-color: #3a3f4b; text-underline-offset: 3px; }
+			.home .sources a:hover { color: var(--link); }
+			@media (prefers-reduced-motion: reduce) { .home .card, .home .img img { transition: none; } }
+		</style>
+	</body>
+</html>

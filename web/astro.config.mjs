@@ -5,10 +5,13 @@ import { defineConfig } from 'astro/config';
 import sitemap from '@astrojs/sitemap';
 import { HOSTING } from '../pipeline/src/hosting.ts';
 import { CITIES } from '../pipeline/src/places.ts';
+import { siteCities, siteConfig } from '../pipeline/src/site.ts';
 
 // hosting settings (TILES_ORIGIN, SITE_DOMAIN) live in the repo-root .env, never in git
 const ENV = fileURLToPath(new URL('../.env', import.meta.url));
 if (existsSync(ENV)) process.loadEnvFile(ENV);
+// what this site is (name, home city, regions, makers): pipeline/src/site.ts, from SITE_* in .env
+const SITE = siteConfig();
 
 /**
  * Map data is not in web/public. In dev, /regions/* is served from the export cache
@@ -16,7 +19,8 @@ if (existsSync(ENV)) process.loadEnvFile(ENV);
  * everything else is proxied from production (R2), same-origin, so any dev port works without CORS.
  * The built site loads R2 directly.
  */
-const CACHE = fileURLToPath(new URL('../data/web/', import.meta.url));
+// WEB_CACHE (as for the pipeline's export): serve another export cache, e.g. a preview built with export --paint-tag
+const CACHE = process.env.WEB_CACHE ? process.env.WEB_CACHE.replace(/\/*$/, '/') : fileURLToPath(new URL('../data/web/', import.meta.url));
 const TYPES = { avif: 'image/avif', webp: 'image/webp', json: 'application/json' };
 
 /** @returns {import('vite').Plugin} */
@@ -55,7 +59,8 @@ const cityRedirects = () => ({
 	hooks: {
 		'astro:build:done': ({ dir }) => {
 			const lines = [];
-			for (const [slug, city] of Object.entries(CITIES)) {
+			for (const slug of siteCities(SITE)) {
+				const city = CITIES[slug];
 				const titleCase = slug.replace(/(^|-)([a-z])/g, (_, s, c) => s + c.toUpperCase());
 				const fromTitle = city.title.trim().replace(/\s+/g, '-');
 				for (const from of new Set([titleCase, fromTitle, slug.toUpperCase()])) {
@@ -102,9 +107,25 @@ function sitemapImages() {
 	return byPath;
 }
 
+/**
+ * SITE_HOME_ONLY (pipeline/src/site.ts): the site is `/` alone. The text pages (authors, blog) are built like any
+ * page; this removes them from dist/ with their pictures, so every other path is the 404 page. Its sitemap is
+ * pages/[sitemap].ts (`/` only) instead of @astrojs/sitemap's.
+ */
+/** @returns {import('astro').AstroIntegration} */
+const homeOnly = () => ({
+	name: 'home-only',
+	hooks: {
+		'astro:build:done': ({ dir }) => {
+			if (!SITE.homeOnly) return;
+			for (const p of ['authors', 'blog', 'og/pages']) rmSync(new URL(p, dir), { recursive: true, force: true });
+		},
+	},
+});
+
 // https://astro.build/config
 export default defineConfig({
-	integrations: [cityRedirects(), devServerUrl(), sitemap({
+	integrations: [cityRedirects(), devServerUrl(), homeOnly(), ...SITE.homeOnly ? [] : [sitemap({
 		filter: (page) => !/\/404\/?$/.test(page),
 		// every built page, plus its images (absolute URLs on the site's domain)
 		serialize(item) {
@@ -113,12 +134,12 @@ export default defineConfig({
 			const images = sitemapImages()[path];
 			return images ? { ...item, url, img: images.map((i) => ({ url: new URL(i.url, item.url).href, caption: i.caption })) } : { ...item, url };
 		},
-	})],
+	})]],
 	devToolbar: { enabled: false }, // nothing in it for a full-screen map; it covered the credits
 	site: process.env.SITE_DOMAIN ? `https://${process.env.SITE_DOMAIN}` : undefined,
 	vite: {
 		// the browser has no process.env: bake the tile origin into the viewer
-		define: { __TILES_ORIGIN__: JSON.stringify(HOSTING.origin), __WEB_CACHE__: JSON.stringify(CACHE) },
+		define: { __TILES_ORIGIN__: JSON.stringify(HOSTING.origin), __WEB_CACHE__: JSON.stringify(CACHE), __SITE__: JSON.stringify(SITE) },
 		// pre-bundle the viewer so the dev server never serves a stale dependency
 		optimizeDeps: { include: ['openseadragon'] },
 		plugins: [regionsOverlay()],

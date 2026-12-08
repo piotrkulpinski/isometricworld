@@ -19,7 +19,8 @@
     "archive": "tsx src/archive.ts",
     "pull": "tsx src/archive.ts pull",
     "og": "tsx src/og.ts",
-    "og-pages": "tsx src/ogpages.ts"
+    "og-pages": "tsx src/ogpages.ts",
+    "mirror": "tsx src/mirror.ts"
   },
   "dependencies": {
     "playwright-core": "^1.65.0",

@@ -15,7 +15,9 @@ import type { EdgeClouds } from "./edgeclouds.ts";
 import type { SearchItem } from "./search.ts";
 import { CAMERA, ecefToEnu, llhToEcef, llhToPixel, useRegion } from "../../../pipeline/src/camera.ts";
 import { CITIES, REGIONS, citySite } from "../../../pipeline/src/places.ts";
+import { UPSTREAM, linkify, type Site } from "../../../pipeline/src/site.ts";
 declare const __TILES_ORIGIN__: string; // TILES_ORIGIN from .env, injected by astro.config.mjs
+declare const __SITE__: Site; // pipeline/src/site.ts from SITE_* in .env, injected by astro.config.mjs
 
 interface World {
   tile_size: number;
@@ -645,9 +647,12 @@ const moreCredits = [
   // Every city of the region can open the mine (Kraków too), so every one credits it
   ...(files.mine ? [`Salt mine: plan by <a href="https://commons.wikimedia.org/wiki/File:Wieliczka_Salt_Mines_2.jpg">W. Hondius, 1645</a> (public domain)`] : []),
   // the method to recreate the derived database (ODbL) and the code
-  `<a href="https://github.com/krasun/isometricworld">Source</a>`,
-  // who built the region, or this city of it (regions/<id>/region.ts `site.madeBy`)
-  `Made by ${maker(SITE.madeBy.slug, SITE.madeBy.name)}`,
+  `<a href="${__SITE__.source}">Source</a>`,
+  // a maker hosting their own map (SITE_MAKERS): their lines, and the project it is built on; else who built the
+  // region, or this city of it (regions/<id>/region.ts `site.madeBy`)
+  ...(__SITE__.makers ? [...__SITE__.makers.split(" · ").map(linkify),
+    `Built on <a href="${UPSTREAM.url}">${UPSTREAM.name}</a> by <a href="${UPSTREAM.author.href}">${UPSTREAM.author.text}</a> (<a href="${UPSTREAM.source}">GitHub</a>)`]
+    : [`Made by ${maker(SITE.madeBy.slug, SITE.madeBy.name)}`]),
 ];
 // each credit stays on one line; the separator rides at the end of the previous one so no line starts with "·"
 document.getElementById("credits")!.innerHTML = `<div class="always">${creditLine(licenceCredits)}</div><div class="lines">${creditLine(moreCredits)}</div>`;
