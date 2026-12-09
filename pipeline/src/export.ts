@@ -756,6 +756,12 @@ async function exportForeground(renders: Map<Key, string>, layer = "fg", minZ = 
   }
   await pool(jobs);
   for (const id of Object.keys(st.sources)) if (!produced.has(id)) { delete st.sources[id]; delete st.hashes[id]; }
+  // keys in a fixed order: jobs add them as they finish, so a run that encodes tiles and one that finds them
+  // cached would otherwise write the same index with a different hash
+  for (const z of Object.keys(index[layer])) {
+    const m = index[layer][Number(z)];
+    index[layer][Number(z)] = Object.fromEntries(Object.keys(m).sort().map((k) => [k, m[k]]));
+  }
   const count = Object.values(index[layer]).reduce((a, m) => a + Object.keys(m).length, 0);
   console.log(`  ${layer} z${minZ}–${NATIVE_Z}: ${count} tiles${layer === "fg" ? " with something tall" : ""}, ${encoded} encoded`);
   checkpoint(true);
